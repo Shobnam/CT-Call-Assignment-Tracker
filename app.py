@@ -990,6 +990,155 @@ def build_master_excel_bytes(master_df: pd.DataFrame) -> bytes:
     return output.getvalue()
 
 
+
+
+import base64
+import urllib.error
+import urllib.request
+
+DEFAULT_SENDGRID_CONFIG: Dict[str, Any] = {
+    "enabled": True,
+    "from_email": "shobnambegum@lupindigitalheal.com",
+    "to_emails": "devendranmudaliar1@lupindigitalhealth.com;Anmolshinde@lupindigitalhealth.com;Snehabhadra@lupindigitalhealth.com",
+    "cc_emails": "jeetentandel@lupindigitalhealth.com;Shobnambegum@lupindigitalhealth.com",
+    "subject": "Daily CT Manual Calls Outcome",
+    "attachment_format": "xlsx",
+    "schedule_time": "22:00",
+    "auto_send_enabled": True,
+    "last_sent_date": "",
+    "last_sent_status": "",
+}
+
+
+def _split_email_list(raw_emails: str) -> List[str]:
+    if not raw_emails:
+        return []
+    parts = raw_emails.replace(",", ";").split(";")
+    cleaned: List[str] = []
+    for p in parts:
+        addr = p.strip()
+        if addr and addr not in cleaned:
+            cleaned.append(addr)
+    return cleaned
+
+
+def build_daily_report_bytes(
+    assigned_df: pd.DataFrame,
+    callers_df: pd.DataFrame,
+    duplicates_df: pd.DataFrame,
+    fmt: str = "xlsx",
+) -> Tuple[bytes, str, str]:
+    today_tag = datetime.now().strftime("%Y-%m-%d")
+    if (fmt or "xlsx").lower() == "csv":
+        csv_text = assigned_df.to_csv(index=False)
+        return (
+            csv_text.encode("utf-8"),
+            f"Daily_CT_Manual_Calls_Outcome_{today_tag}.csv",
+            "text/csv",
+        )
+    xlsx_bytes = build_excel_export(assigned_df, callers_df, duplicates_df)
+    return (
+        xlsx_bytes,
+        f"Daily_CT_Manual_Calls_Outcome_{today_tag}.xlsx",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+
+
+def send_sendgrid_report_email(
+    api_key: str,
+    from_email: str,
+    to_raw: str,
+    cc_raw: str,
+    subject: str,
+    assigned_df: pd.DataFrame,
+    callers_df: pd.DataFrame,
+    duplicates_df: pd.DataFrame,
+    fmt: str = "xlsx",
+) -> Tuple[bool, str]:
+    key = (api_key or "").strip()
+    if not key:
+        return False, "SendGrid API Key missing hai (SENDGRID_API_KEY ya UI input mein daalein)."
+
+    sender = (from_email or "").strip()
+    if not sender:
+        return False, "From email address khali hai."
+
+    to_list = _split_email_list(to_raw)
+    if not to_list:
+        return False, "Kam se kam ek To email address zaroori hai."
+
+    cc_list = _split_email_list(cc_raw)
+
+    total_rows = len(assigned_df)
+    done_rows = int(assigned_df["call_outcome"].isin(DONE_OUTCOMES).sum()) if "call_outcome" in assigned_df.columns else 0
+    pending_rows = total_rows - done_rows
+    tickets_rows = int((assigned_df["source_tab"] == "Tickets").sum()) if "source_tab" in assigned_df.columns else 0
+    now_display = datetime.now().strftime("%d-%b-%Y %I:%M %p")
+
+    plain_body = (
+        f"Hi Team,\n\n"
+        f"Please find attached the Daily CT Manual Calls Outcome report as of {now_display}.\n\n"
+        f"Summary:\n"
+        f"- Total Rows: {total_rows}\n"
+        f"- Logged / Done: {done_rows}\n"
+        f"- Pending: {pending_rows}\n"
+        f"- Tickets Rows: {tickets_rows}\n\n"
+        f"Regards,\n"
+        f"Shobnam Begum"
+    )
+
+    att_bytes, att_filename, att_mime = build_daily_report_bytes(
+        assigned_df=assigned_df,
+        callers_df=callers_df,
+        duplicates_df=duplicates_df,
+        fmt=fmt,
+    )
+    encoded_file = base64.b64encode(att_bytes).decode("ascii")
+
+    personalization: Dict[str, Any] = {
+        "to": [{"email": addr} for addr in to_list],
+    }
+    if cc_list:
+        personalization["cc"] = [{"email": addr} for addr in cc_list]
+
+    payload = {
+        "personalizations": [personalization],
+        "from": {"email": sender},
+        "subject": (subject or "Daily CT Manual Calls Outcome").strip(),
+        "content": [{"type": "text/plain", "value": plain_body}],
+        "attachments": [
+            {
+                "content": encoded_file,
+                "filename": att_filename,
+                "type": att_mime,
+                "disposition": "attachment",
+            }
+        ],
+    }
+
+    req = urllib.request.Request(
+        url="https://api.sendgrid.com/v3/mail/send",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {key}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            status_code = resp.getcode()
+            if 200 <= status_code < 300:
+                return True, f"Report sent successfully via SendGrid (HTTP {status_code}) -> {', '.join(to_list)}"
+            return False, f"SendGrid returned unexpected status HTTP {status_code}"
+    except urllib.error.HTTPError as e:
+        err_detail = e.read().decode("utf-8", errors="replace")
+        return False, f"SendGrid HTTP {e.code}: {err_detail[:300]}"
+    except Exception as e:
+        return False, f"SendGrid send error: {str(e)}"
+
+
 # ==============================================================================
 # STREAMLIT UI
 # ==============================================================================
@@ -1128,6 +1277,13 @@ def _init_state() -> None:
             st.session_state["shared_file_name"] = shared["file_name"]
             st.session_state["shared_uploaded_at"] = shared["uploaded_at"]
             _run_assignment(force_fresh=False)
+    if "sendgrid_cfg" not in st.session_state:
+        saved_sg = load_setting("sendgrid_config", DEFAULT_SENDGRID_CONFIG, DB_PATH)
+        merged_sg = dict(DEFAULT_SENDGRID_CONFIG)
+        if isinstance(saved_sg, dict):
+            merged_sg.update(saved_sg)
+        st.session_state["sendgrid_cfg"] = merged_sg
+
     if "master_data_df" not in st.session_state:
         st.session_state["master_data_df"] = None
     if "master_file_sig" not in st.session_state:
@@ -2029,3 +2185,157 @@ with tabs[5]:
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             type="primary",
         )
+
+        st.markdown("---")
+        st.subheader("SendGrid Daily 10:00 PM Auto-Report")
+        st.caption(
+            "Roz raat **10:00 PM** (`22:00`) ko aaj ka data CSV ya Excel mein send karne ke liye SendGrid settings configure karein. "
+            "Note: Streamlit app jab open/active ho tab 22:00 ke baad din mein ek baar auto-send trigger hoga; guaranteed exact 10 PM background run ke liye neeche diya gaya GitHub Actions / cron script bhi use kar sakte hain."
+        )
+
+        sg_cfg = st.session_state["sendgrid_cfg"]
+        import os
+        env_sg_key = os.getenv("SENDGRID_API_KEY", "")
+
+        sg_api_key = st.text_input(
+            "SendGrid API Key",
+            value=env_sg_key,
+            type="password",
+            placeholder="SG.xxxxxxxxxxxxxxxxxxxxxx (ya environment variable SENDGRID_API_KEY set karein)",
+            key="sg_api_key_input",
+        )
+        sg_from = st.text_input(
+            "From Email (SendGrid Verified Sender)",
+            value=str(sg_cfg.get("from_email", "")),
+            key="sg_from_input",
+        )
+        sg_to = st.text_input(
+            "To Emails (; ya , se separate karein)",
+            value=str(sg_cfg.get("to_emails", "")),
+            key="sg_to_input",
+        )
+        sg_cc = st.text_input(
+            "CC Emails (; ya , se separate karein)",
+            value=str(sg_cfg.get("cc_emails", "")),
+            key="sg_cc_input",
+        )
+        sg_subj = st.text_input(
+            "Subject",
+            value=str(sg_cfg.get("subject", "Daily CT Manual Calls Outcome")),
+            key="sg_subj_input",
+        )
+
+        sc1, sc2, sc3 = st.columns([1.0, 1.0, 1.2])
+        with sc1:
+            sg_fmt = st.selectbox(
+                "Attachment Format",
+                options=["xlsx", "csv"],
+                index=0 if str(sg_cfg.get("attachment_format", "xlsx")).lower() != "csv" else 1,
+                key="sg_fmt_input",
+            )
+        with sc2:
+            sg_sched = st.text_input(
+                "Daily Schedule Time (24h HH:MM)",
+                value=str(sg_cfg.get("schedule_time", "22:00")),
+                key="sg_sched_input",
+            )
+        with sc3:
+            sg_auto = st.checkbox(
+                "Auto-send at/after scheduled time (when app active)",
+                value=bool(sg_cfg.get("auto_send_enabled", True)),
+                key="sg_auto_input",
+            )
+
+        b_sg1, b_sg2 = st.columns(2)
+        with b_sg1:
+            if st.button("Save SendGrid Settings"):
+                new_sg = {
+                    **sg_cfg,
+                    "from_email": sg_from.strip(),
+                    "to_emails": sg_to.strip(),
+                    "cc_emails": sg_cc.strip(),
+                    "subject": sg_subj.strip() or "Daily CT Manual Calls Outcome",
+                    "attachment_format": sg_fmt,
+                    "schedule_time": sg_sched.strip() or "22:00",
+                    "auto_send_enabled": bool(sg_auto),
+                }
+                st.session_state["sendgrid_cfg"] = new_sg
+                save_setting("sendgrid_config", new_sg, DB_PATH)
+                st.success("SendGrid settings saved!")
+                st.rerun()
+
+        with b_sg2:
+            if st.button("Send Today's Report Now via SendGrid", type="primary"):
+                new_sg = {
+                    **sg_cfg,
+                    "from_email": sg_from.strip(),
+                    "to_emails": sg_to.strip(),
+                    "cc_emails": sg_cc.strip(),
+                    "subject": sg_subj.strip() or "Daily CT Manual Calls Outcome",
+                    "attachment_format": sg_fmt,
+                    "schedule_time": sg_sched.strip() or "22:00",
+                    "auto_send_enabled": bool(sg_auto),
+                }
+                st.session_state["sendgrid_cfg"] = new_sg
+                save_setting("sendgrid_config", new_sg, DB_PATH)
+                ok, msg = send_sendgrid_report_email(
+                    api_key=sg_api_key or env_sg_key,
+                    from_email=new_sg["from_email"],
+                    to_raw=new_sg["to_emails"],
+                    cc_raw=new_sg["cc_emails"],
+                    subject=new_sg["subject"],
+                    assigned_df=adf,
+                    callers_df=st.session_state["callers_df"],
+                    duplicates_df=st.session_state.get("duplicates_df", pd.DataFrame()),
+                    fmt=new_sg["attachment_format"],
+                )
+                if ok:
+                    new_sg["last_sent_date"] = datetime.now().strftime("%Y-%m-%d")
+                    new_sg["last_sent_status"] = msg
+                    st.session_state["sendgrid_cfg"] = new_sg
+                    save_setting("sendgrid_config", new_sg, DB_PATH)
+                    st.success(msg)
+                else:
+                    new_sg["last_sent_status"] = msg
+                    st.session_state["sendgrid_cfg"] = new_sg
+                    save_setting("sendgrid_config", new_sg, DB_PATH)
+                    st.error(msg)
+
+        # Auto-send check at/after scheduled time (e.g., 22:00) once per day when app is active
+        effective_key = sg_api_key or env_sg_key
+        now_dt = datetime.now()
+        today_iso = now_dt.strftime("%Y-%m-%d")
+        sched_parts = str(sg_cfg.get("schedule_time", "22:00")).split(":")
+        try:
+            sched_h = int(sched_parts[0])
+            sched_m = int(sched_parts[1]) if len(sched_parts) > 1 else 0
+        except Exception:
+            sched_h, sched_m = 22, 0
+
+        past_schedule = (now_dt.hour, now_dt.minute) >= (sched_h, sched_m)
+        if (
+            bool(sg_cfg.get("auto_send_enabled", True))
+            and past_schedule
+            and str(sg_cfg.get("last_sent_date", "")) != today_iso
+            and effective_key.strip()
+        ):
+            auto_ok, auto_msg = send_sendgrid_report_email(
+                api_key=effective_key,
+                from_email=str(sg_cfg.get("from_email", "")),
+                to_raw=str(sg_cfg.get("to_emails", "")),
+                cc_raw=str(sg_cfg.get("cc_emails", "")),
+                subject=str(sg_cfg.get("subject", "Daily CT Manual Calls Outcome")),
+                assigned_df=adf,
+                callers_df=st.session_state["callers_df"],
+                duplicates_df=st.session_state.get("duplicates_df", pd.DataFrame()),
+                fmt=str(sg_cfg.get("attachment_format", "xlsx")),
+            )
+            sg_cfg["last_sent_date"] = today_iso
+            sg_cfg["last_sent_status"] = auto_msg
+            st.session_state["sendgrid_cfg"] = sg_cfg
+            save_setting("sendgrid_config", sg_cfg, DB_PATH)
+            if auto_ok:
+                st.info(f"Scheduled report sent: {auto_msg}")
+
+        if sg_cfg.get("last_sent_status"):
+            st.caption(f"Last SendGrid Status (`{sg_cfg.get('last_sent_date', '-')}`): {sg_cfg.get('last_sent_status')}")
