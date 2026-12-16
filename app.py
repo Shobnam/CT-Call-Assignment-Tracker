@@ -321,7 +321,7 @@ def load_tickets_data(
             parts.append(r.special_instructions_clean)
         reason_parts.append(" | ".join(parts) if parts else "Ticket calling request")
     tdf["clean_reason"] = reason_parts
-    tdf["clean_reporting_dt"] = tdf["requested_session_date_clean"]
+    tdf["clean_reporting_dt"] = ""
     tdf["session_slot"] = tdf.apply(
         lambda r: f"Req Session: {r.requested_session_date_clean}" if r.requested_session_date_clean else "Ticket Request",
         axis=1,
@@ -1204,8 +1204,8 @@ with st.sidebar:
     st.markdown("### Ops Control")
     assigned_now = st.session_state.get("assigned_df")
     if assigned_now is not None and not assigned_now.empty:
-        rep_dates = [d for d in assigned_now["clean_reporting_dt"].dropna().unique() if str(d).strip()]
-        st.info(f"**Reporting Date:** {', '.join(rep_dates) if rep_dates else 'N/A'}")
+        current_date_str = datetime.now().strftime("%d-%b-%Y")
+        st.info(f"**Current Date:** {current_date_str}")
         st.caption(f"Total Rows Loaded: **{len(assigned_now)}** | Unique IDs: **{assigned_now['clean_identifier'].nunique()}**")
     else:
         st.caption("Upload `Daily CT Uploa.xlsx` in **Tab 1** to begin.")
