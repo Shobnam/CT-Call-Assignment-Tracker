@@ -1164,37 +1164,25 @@ with tabs[2]:
             )
 
         matrix_df = pd.DataFrame(summary_records)
-        styled_matrix = (
-            matrix_df.style.set_properties(
-                **{
-                    "background-color": "#FFFFFF",
-                    "color": "#1E293B",
-                    "border-color": "#E2E8F0",
-                    "font-size": "13px",
-                }
-            )
-            .set_table_styles(
-                [
-                    {
-                        "selector": "th",
-                        "props": [
-                            ("background-color", "#0F4C5C"),
-                            ("color", "#FFFFFF"),
-                            ("font-weight", "600"),
-                            ("border-color", "#0F4C5C"),
-                            ("padding", "8px 12px"),
-                        ],
-                    },
-                    {
-                        "selector": "td",
-                        "props": [("padding", "8px 12px")],
-                    },
-                ]
-            )
-            .background_gradient(subset=["Total"], cmap="Teal")
-            .format({"Total": "{:d}", "Done": "{:d}", "Pending": "{:d}"})
+        st.dataframe(
+            matrix_df,
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "Caller": st.column_config.TextColumn("Caller", width="medium"),
+                "Status": st.column_config.TextColumn("Status", width="medium"),
+                "Total": st.column_config.ProgressColumn(
+                    "Total",
+                    format="%d",
+                    min_value=0,
+                    max_value=max(int(matrix_df["Total"].max()), 1),
+                    width="small",
+                ),
+                "Done": st.column_config.NumberColumn("Done", format="%d", width="small"),
+                "Pending": st.column_config.NumberColumn("Pending", format="%d", width="small"),
+                "Languages Assigned": st.column_config.TextColumn("Languages Assigned", width="large"),
+            },
         )
-        st.dataframe(styled_matrix, use_container_width=True, hide_index=True)
 
         st.markdown("---")
         selected_caller = st.radio(
