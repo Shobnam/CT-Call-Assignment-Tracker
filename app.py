@@ -800,6 +800,34 @@ def build_appended_master_df(
     return combined
 
 
+def get_past_history_for_identifier(
+    identifier: str,
+    master_df: Optional[pd.DataFrame],
+) -> pd.DataFrame:
+    target_id = norm_id(identifier)
+    if not target_id or master_df is None or master_df.empty:
+        return pd.DataFrame(
+            columns=["Date", "Reporting_Date", "Assigned_Caller", "Call_Outcome", "Comment", "Next_Call_Date"]
+        )
+
+    m = master_df.copy()
+    for col in MASTER_DATA_COLUMNS:
+        if col not in m.columns:
+            m[col] = ""
+    m["Identifier"] = m["Identifier"].apply(norm_id)
+    matched = m[m["Identifier"] == target_id].copy()
+    if matched.empty:
+        return pd.DataFrame(
+            columns=["Date", "Reporting_Date", "Assigned_Caller", "Call_Outcome", "Comment", "Next_Call_Date"]
+        )
+
+    for c in ["Date", "Reporting_Date", "Assigned_Caller", "Call_Outcome", "Comment", "Next_Call_Date"]:
+        matched[c] = matched[c].apply(norm_text)
+
+    cols = ["Date", "Reporting_Date", "Assigned_Caller", "Call_Outcome", "Comment", "Next_Call_Date"]
+    return matched[cols].reset_index(drop=True)
+
+
 def build_master_excel_bytes(master_df: pd.DataFrame) -> bytes:
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
@@ -1468,6 +1496,16 @@ with tabs[2]:
                     f"**Reason:** {rec_row['clean_reason']}",
                     unsafe_allow_html=True,
                 )
+                past_hist_df = get_past_history_for_identifier(
+                    str(rec_row["clean_identifier"]),
+                    st.session_state.get("master_data_df"),
+                )
+                st.markdown("**Past Outcome & Comment (From Uploaded Master Data):**")
+                if not past_hist_df.empty:
+                    st.dataframe(past_hist_df, use_container_width=True, hide_index=True, height=150)
+                else:
+                    st.caption("No past history found in uploaded Master Data (Tab 6) for this ID.")
+
                 st.markdown("---")
                 # Full 25-column context grid
                 all_25_dict = {col: rec_row.get(col, "") for col in EXPECTED_25_COLUMNS}
