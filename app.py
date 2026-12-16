@@ -1502,13 +1502,16 @@ with tabs[1]:
         )
         done_cnt = int(adf["call_outcome"].isin(DONE_OUTCOMES).sum())
 
-        k1, k2, k3, k4, k5, k6 = st.columns(6)
-        k1.markdown(f"<div class=\x27kpi-card\x27><div class=\x27kpi-label\x27>Total Rows</div><div class=\x27kpi-value\x27>{total_rows}</div></div>", unsafe_allow_html=True)
-        k2.markdown(f"<div class=\x27kpi-card teal\x27><div class=\x27kpi-label\x27>Unique IDs</div><div class=\x27kpi-value\x27>{unique_ids}</div></div>", unsafe_allow_html=True)
-        k3.markdown(f"<div class=\x27kpi-card\x27><div class=\x27kpi-label\x27>Manual Call</div><div class=\x27kpi-value\x27>{manual_cnt}</div></div>", unsafe_allow_html=True)
-        k4.markdown(f"<div class=\x27kpi-card teal\x27><div class=\x27kpi-label\x27>AI Selected</div><div class=\x27kpi-value\x27>{ai_cnt}</div></div>", unsafe_allow_html=True)
-        k5.markdown(f"<div class=\x27kpi-card amber\x27><div class=\x27kpi-label\x27>Keep / Postpone / Cancel</div><div class=\x27kpi-value\x27>{other_actions_cnt}</div></div>", unsafe_allow_html=True)
-        k6.markdown(f"<div class=\x27kpi-card emerald\x27><div class=\x27kpi-label\x27>Logged / Done</div><div class=\x27kpi-value\x27>{done_cnt}</div></div>", unsafe_allow_html=True)
+        tickets_cnt = int((adf["source_tab"] == "Tickets").sum()) if "source_tab" in adf.columns else 0
+
+        k1, k2, k3, k4, k5, k6, k7 = st.columns(7)
+        k1.markdown(f"<div class='kpi-card'><div class='kpi-label'>Total Rows</div><div class='kpi-value'>{total_rows}</div></div>", unsafe_allow_html=True)
+        k2.markdown(f"<div class='kpi-card teal'><div class='kpi-label'>Unique IDs</div><div class='kpi-value'>{unique_ids}</div></div>", unsafe_allow_html=True)
+        k3.markdown(f"<div class='kpi-card'><div class='kpi-label'>Manual Call</div><div class='kpi-value'>{manual_cnt}</div></div>", unsafe_allow_html=True)
+        k4.markdown(f"<div class='kpi-card teal'><div class='kpi-label'>AI Selected</div><div class='kpi-value'>{ai_cnt}</div></div>", unsafe_allow_html=True)
+        k5.markdown(f"<div class='kpi-card amber'><div class='kpi-label'>Keep / Postpone / Cancel</div><div class='kpi-value'>{other_actions_cnt}</div></div>", unsafe_allow_html=True)
+        k6.markdown(f"<div class='kpi-card rose'><div class='kpi-label'>Tickets</div><div class='kpi-value'>{tickets_cnt}</div></div>", unsafe_allow_html=True)
+        k7.markdown(f"<div class='kpi-card emerald'><div class='kpi-label'>Logged / Done</div><div class='kpi-value'>{done_cnt}</div></div>", unsafe_allow_html=True)
 
         st.markdown(" ")
         f0, f1, f2, f3, f4 = st.columns([1.0, 1.1, 1.1, 1.1, 1.3])
