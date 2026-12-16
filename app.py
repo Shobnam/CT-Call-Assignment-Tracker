@@ -618,6 +618,122 @@ def build_caller_zip_export(df: pd.DataFrame) -> bytes:
     return zip_buf.getvalue()
 
 
+
+MASTER_DATA_COLUMNS: List[str] = [
+    "Date",
+    "Reporting_Date",
+    "Identifier",
+    "Patient_Name",
+    "Language",
+    "Assigned_Caller",
+    "Final_Action",
+    "Call_Outcome",
+    "Comment",
+    "Next_Call_Date",
+    "Reassigned_From",
+]
+
+
+def load_master_data_file(file_bytes: bytes, file_name: str) -> pd.DataFrame:
+    lower_name = (file_name or "").lower()
+    if lower_name.endswith(".csv"):
+        mdf = pd.read_csv(io.BytesIO(file_bytes))
+    else:
+        excel_file = pd.ExcelFile(io.BytesIO(file_bytes), engine="openpyxl")
+        sheet = "Master_Data" if "Master_Data" in excel_file.sheet_names else excel_file.sheet_names[0]
+        mdf = pd.read_excel(excel_file, sheet_name=sheet)
+
+    for col in MASTER_DATA_COLUMNS:
+        if col not in mdf.columns:
+            mdf[col] = ""
+    return mdf
+
+
+def build_appended_master_df(
+    assigned_df: pd.DataFrame,
+    existing_master_df: Optional[pd.DataFrame] = None,
+) -> pd.DataFrame:
+    today_str = datetime.now().strftime("%Y-%m-%d")
+    today_rows: List[Dict[str, str]] = []
+
+    for r in assigned_df.itertuples():
+        rep_dt = norm_text(getattr(r, "clean_reporting_dt", "")) or today_str
+        today_rows.append(
+            {
+                "Date": today_str,
+                "Reporting_Date": rep_dt,
+                "Identifier": norm_id(getattr(r, "clean_identifier", "")),
+                "Patient_Name": norm_text(getattr(r, "clean_name", "")),
+                "Language": norm_lang(getattr(r, "resolved_language", getattr(r, "clean_language", ""))),
+                "Assigned_Caller": norm_text(getattr(r, "assigned_caller", "")),
+                "Final_Action": norm_text(getattr(r, "clean_action", "")),
+                "Call_Outcome": norm_text(getattr(r, "call_outcome", "")) or "Pending",
+                "Comment": norm_text(getattr(r, "comment", "")),
+                "Next_Call_Date": norm_text(getattr(r, "next_call_date", "")),
+                "Reassigned_From": norm_text(getattr(r, "reassigned_from", "")),
+            }
+        )
+
+    today_df = pd.DataFrame(today_rows, columns=MASTER_DATA_COLUMNS)
+
+    if existing_master_df is None or existing_master_df.empty:
+        return today_df
+
+    base_m = existing_master_df.copy()
+    for col in MASTER_DATA_COLUMNS:
+        if col not in base_m.columns:
+            base_m[col] = ""
+    base_m = base_m[MASTER_DATA_COLUMNS].copy()
+
+    for col in MASTER_DATA_COLUMNS:
+        base_m[col] = base_m[col].apply(norm_text)
+
+    # Avoid duplicating rows for the exact same Date + Reporting_Date + Identifier + Assigned_Caller
+    existing_keys = set(
+        zip(
+            base_m["Date"],
+            base_m["Reporting_Date"],
+            base_m["Identifier"],
+            base_m["Assigned_Caller"],
+        )
+    )
+
+    new_only_rows = []
+    for tr in today_df.itertuples():
+        key = (tr.Date, tr.Reporting_Date, tr.Identifier, tr.Assigned_Caller)
+        if key not in existing_keys:
+            new_only_rows.append(
+                {
+                    "Date": tr.Date,
+                    "Reporting_Date": tr.Reporting_Date,
+                    "Identifier": tr.Identifier,
+                    "Patient_Name": tr.Patient_Name,
+                    "Language": tr.Language,
+                    "Assigned_Caller": tr.Assigned_Caller,
+                    "Final_Action": tr.Final_Action,
+                    "Call_Outcome": tr.Call_Outcome,
+                    "Comment": tr.Comment,
+                    "Next_Call_Date": tr.Next_Call_Date,
+                    "Reassigned_From": tr.Reassigned_From,
+                }
+            )
+
+    if new_only_rows:
+        combined = pd.concat([base_m, pd.DataFrame(new_only_rows, columns=MASTER_DATA_COLUMNS)], ignore_index=True)
+    else:
+        combined = base_m
+
+    return combined
+
+
+def build_master_excel_bytes(master_df: pd.DataFrame) -> bytes:
+    output = io.BytesIO()
+    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        master_df.to_excel(writer, sheet_name="Master_Data", index=False)
+    output.seek(0)
+    return output.getvalue()
+
+
 # ==============================================================================
 # STREAMLIT UI
 # ==============================================================================
@@ -746,6 +862,10 @@ def _init_state() -> None:
         st.session_state["available_sheets"] = []
     if "file_sig" not in st.session_state:
         st.session_state["file_sig"] = None
+    if "master_data_df" not in st.session_state:
+        st.session_state["master_data_df"] = None
+    if "master_file_sig" not in st.session_state:
+        st.session_state["master_file_sig"] = None
 
 
 def _merge_saved_logs(df: pd.DataFrame) -> pd.DataFrame:
@@ -1485,32 +1605,45 @@ with tabs[4]:
 
 
 # ==============================================================================
-# TAB 6: EXPORT REPORT
+# TAB 6: EXPORT REPORT (MASTER DATA + APPEND)
 # ==============================================================================
 with tabs[5]:
     adf = st.session_state.get("assigned_df")
-    dups_df = st.session_state.get("duplicates_df", pd.DataFrame())
     if adf is None or adf.empty:
         st.info("Please upload an Excel workbook in **Tab 1: Upload & Caller Setup** first.")
     else:
-        st.subheader("Download Final Reports")
-        st.caption("Export consolidated workbook (`All_Assigned_Calls`, `Caller_Summary`, `Duplicate_IDs`) or caller-wise ZIP.")
+        st.subheader("Master Data (Appended)")
+        st.caption(
+            "Purani Master Data sheet upload karein (optional). Aaj ke records uske neeche append hokar "
+            "ek single Master Data file mein download ke liye ready ho jayenge."
+        )
 
-        col_ex1, col_ex2 = st.columns(2)
-        with col_ex1:
-            excel_bytes = build_excel_export(adf, st.session_state["callers_df"], dups_df)
-            st.download_button(
-                label="Download Consolidated Excel (.xlsx)",
-                data=excel_bytes,
-                file_name="Daily_CT_Assigned_Report.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                type="primary",
-            )
-        with col_ex2:
-            zip_bytes = build_caller_zip_export(adf)
-            st.download_button(
-                label="Download Caller-Wise Queues (.zip)",
-                data=zip_bytes,
-                file_name="Caller_Queues_Bundle.zip",
-                mime="application/zip",
-            )
+        master_upload = st.file_uploader(
+            "Upload Previous Master Data (.xlsx / .csv)",
+            type=["xlsx", "csv"],
+            key="master_data_uploader",
+        )
+        if master_upload is not None:
+            m_bytes = master_upload.getvalue()
+            m_sig = (master_upload.name, len(m_bytes))
+            if st.session_state.get("master_file_sig") != m_sig:
+                st.session_state["master_data_df"] = load_master_data_file(m_bytes, master_upload.name)
+                st.session_state["master_file_sig"] = m_sig
+                st.success(f"Loaded `{master_upload.name}` ({len(st.session_state['master_data_df'])} rows).")
+
+        appended_master_df = build_appended_master_df(
+            assigned_df=adf,
+            existing_master_df=st.session_state.get("master_data_df"),
+        )
+
+        st.markdown(f"**Total Rows in Appended Master Data:** **{len(appended_master_df)}**")
+        st.dataframe(appended_master_df, use_container_width=True, hide_index=True, height=380)
+
+        master_xlsx = build_master_excel_bytes(appended_master_df)
+        st.download_button(
+            label="Download Appended Master Data (.xlsx)",
+            data=master_xlsx,
+            file_name="Master_Data_Appended.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            type="primary",
+        )
