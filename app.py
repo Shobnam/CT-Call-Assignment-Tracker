@@ -589,10 +589,15 @@ def init_db(db_path: str = "call_tracker.db") -> None:
                 sheets_json TEXT,
                 uploaded_at TEXT,
                 data_json TEXT,
-                duplicates_json TEXT
+                duplicates_json TEXT,
+                tickets_json TEXT
             )
             """
         )
+        try:
+            conn.execute("ALTER TABLE shared_workbook ADD COLUMN tickets_json TEXT")
+        except Exception:
+            pass
         conn.commit()
 
 
@@ -695,27 +700,31 @@ def save_shared_workbook(
     sheets: List[str],
     file_name: str,
     sheet_name: str,
+    tickets_df: Optional[pd.DataFrame] = None,
     db_path: str = "call_tracker.db",
 ) -> None:
     init_db(db_path)
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     data_json = df.to_json(orient="records", date_format="iso")
     dups_json = duplicates_df.to_json(orient="records", date_format="iso")
+    t_df = tickets_df if tickets_df is not None else pd.DataFrame()
+    tickets_json = t_df.to_json(orient="records", date_format="iso")
     with sqlite3.connect(db_path) as conn:
         conn.execute(
             """
             INSERT INTO shared_workbook (
-                id, file_name, sheet_name, sheets_json, uploaded_at, data_json, duplicates_json
-            ) VALUES (1, ?, ?, ?, ?, ?, ?)
+                id, file_name, sheet_name, sheets_json, uploaded_at, data_json, duplicates_json, tickets_json
+            ) VALUES (1, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 file_name = excluded.file_name,
                 sheet_name = excluded.sheet_name,
                 sheets_json = excluded.sheets_json,
                 uploaded_at = excluded.uploaded_at,
                 data_json = excluded.data_json,
-                duplicates_json = excluded.duplicates_json
+                duplicates_json = excluded.duplicates_json,
+                tickets_json = excluded.tickets_json
             """,
-            (file_name, sheet_name, json.dumps(sheets), now_str, data_json, dups_json),
+            (file_name, sheet_name, json.dumps(sheets), now_str, data_json, dups_json, tickets_json),
         )
         conn.commit()
 
@@ -727,7 +736,7 @@ def load_shared_workbook(
     with sqlite3.connect(db_path) as conn:
         cur = conn.execute(
             """
-            SELECT file_name, sheet_name, sheets_json, uploaded_at, data_json, duplicates_json
+            SELECT file_name, sheet_name, sheets_json, uploaded_at, data_json, duplicates_json, tickets_json
             FROM shared_workbook WHERE id = 1
             """
         )
@@ -737,6 +746,7 @@ def load_shared_workbook(
     try:
         df_loaded = pd.read_json(io.StringIO(row[4]), orient="records")
         dups_loaded = pd.read_json(io.StringIO(row[5] or "[]"), orient="records")
+        tickets_loaded = pd.read_json(io.StringIO(row[6] or "[]"), orient="records") if len(row) > 6 and row[6] else pd.DataFrame()
         sheets_list = json.loads(row[2] or "[]")
         return {
             "file_name": row[0] or "Shared_Workbook.xlsx",
@@ -745,6 +755,7 @@ def load_shared_workbook(
             "uploaded_at": row[3] or "",
             "df": df_loaded,
             "duplicates_df": dups_loaded,
+            "tickets_df": tickets_loaded,
         }
     except Exception:
         return None
@@ -1076,6 +1087,7 @@ def _init_state() -> None:
         shared = load_shared_workbook(DB_PATH)
         if shared is not None and not shared["df"].empty:
             st.session_state["raw_loaded_df"] = shared["df"]
+            st.session_state["tickets_loaded_df"] = shared.get("tickets_df", pd.DataFrame())
             st.session_state["duplicates_df"] = shared["duplicates_df"]
             st.session_state["available_sheets"] = shared["sheets"]
             st.session_state["shared_file_name"] = shared["file_name"]
@@ -1155,6 +1167,11 @@ def _run_assignment(force_fresh: bool = False) -> None:
             merged.at[idx, "clean_preferred_caller"] = overrides[cid]
 
     tickets_base_df = st.session_state.get("tickets_loaded_df")
+    if (tickets_base_df is None or tickets_base_df.empty) and st.session_state.get("assigned_df") is not None:
+        prev_adf = st.session_state["assigned_df"]
+        if "source_tab" in prev_adf.columns and (prev_adf["source_tab"] == "Tickets").any():
+            tickets_base_df = prev_adf[prev_adf["source_tab"] == "Tickets"].copy()
+            st.session_state["tickets_loaded_df"] = tickets_base_df
     if tickets_base_df is not None and not tickets_base_df.empty:
         merged_tickets = _merge_saved_logs(tickets_base_df)
         for col in merged.columns:
@@ -1267,6 +1284,7 @@ with tabs[0]:
                     sheets=sheets_list,
                     file_name=uploaded_file.name,
                     sheet_name=active_sh,
+                    tickets_df=t_loaded,
                     db_path=DB_PATH,
                 )
                 _run_assignment(force_fresh=False)
@@ -1297,6 +1315,7 @@ with tabs[0]:
                         sheets=sheets_now,
                         file_name=uploaded_file.name,
                         sheet_name=chosen_sheet,
+                        tickets_df=t_loaded,
                         db_path=DB_PATH,
                     )
                     _run_assignment(force_fresh=True)
