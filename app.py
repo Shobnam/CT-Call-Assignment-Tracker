@@ -220,10 +220,118 @@ def load_excel_data(
     duplicates_df = df[df["is_duplicate_id"]].sort_values(["clean_identifier", "row_order"]).copy()
 
     # Create row_uid so even duplicate rows can be tracked distinctly if needed
+    df["source_tab"] = "Manual Calling List"
+    df["requested_session_date_clean"] = df["clean_scheduled_dt"]
+    df["ticket_id_clean"] = ""
+    df["requested_by_clean"] = ""
+    df["priority_clean"] = ""
+    df["ticket_status_clean"] = ""
+    df["special_instructions_clean"] = ""
     df["row_uid"] = [
-        f"{r.clean_identifier or 'NOID'}__R{r.row_order}" for r in df.itertuples()
+        f"MAN__{r.clean_identifier or 'NOID'}__R{r.row_order}" for r in df.itertuples()
     ]
     return df, duplicates_df, sheets
+
+
+def load_tickets_data(
+    file_bytes: bytes, sheet_name: Optional[str] = None
+) -> pd.DataFrame:
+    """
+    Loads the `Tickets` sheet from the uploaded workbook and normalizes ticket columns
+    so both `Manual Calling List` and `Tickets` can be manually called and load-balanced
+    across callers while preserving Requested Sessions Date, Priority, Requested by,
+    Special Instructions, Ticket ID, and Status.
+    """
+    excel_file = pd.ExcelFile(io.BytesIO(file_bytes), engine="openpyxl")
+    sheets = excel_file.sheet_names
+    ticket_candidates = [s for s in sheets if str(s).strip().lower() in {"tickets", "ticket"}]
+    target_sheet = (
+        sheet_name
+        if sheet_name in sheets
+        else (ticket_candidates[0] if ticket_candidates else None)
+    )
+    if not target_sheet:
+        return pd.DataFrame()
+
+    raw_tdf = pd.read_excel(excel_file, sheet_name=target_sheet)
+    if raw_tdf is None or raw_tdf.empty:
+        return pd.DataFrame()
+
+    tdf = raw_tdf.copy()
+    tdf["row_order"] = range(1, len(tdf) + 1)
+    tdf["source_tab"] = "Tickets"
+
+    # Match column names flexibly
+    col_map_lower = {str(c).strip().lower(): c for c in tdf.columns}
+
+    def _pick_col(candidates: List[str]) -> Optional[str]:
+        for cand in candidates:
+            if cand.lower() in col_map_lower:
+                return col_map_lower[cand.lower()]
+        return None
+
+    c_pid = _pick_col(["patient id", "patient_id", "identifier"])
+    c_tid = _pick_col(["ticket id", "ticket_id", "id"])
+    c_req_by = _pick_col(["requested by", "requested_by"])
+    c_req_dt = _pick_col(["requested sessions date", "requested session date", "requested_sessions_date"])
+    c_onb_dt = _pick_col(["patient onboarding/ renewal start date", "patient onboarding / renewal start date", "onboarding_date"])
+    c_lang = _pick_col(["language preference", "language_preference", "language"])
+    c_inst = _pick_col(["special instructions", "special_instructions", "instructions"])
+    c_prio = _pick_col(["priority"])
+    c_status = _pick_col(["status"])
+    c_remarks = _pick_col(["remarks", "comment"])
+
+    def _fmt_t_dt(val: Any) -> str:
+        if val is None or (isinstance(val, float) and pd.isna(val)):
+            return ""
+        try:
+            dt = pd.to_datetime(val)
+            if pd.isna(dt):
+                return norm_text(val)
+            if dt.hour == 0 and dt.minute == 0 and dt.second == 0:
+                return dt.strftime("%Y-%m-%d")
+            return dt.strftime("%Y-%m-%d %H:%M")
+        except Exception:
+            return norm_text(val)
+
+    tdf["clean_identifier"] = tdf[c_pid].apply(norm_id) if c_pid else ""
+    tdf["clean_name"] = tdf["clean_identifier"].apply(lambda x: f"Ticket Patient ({x})" if x else "Ticket Patient")
+    tdf["ticket_id_clean"] = tdf[c_tid].apply(norm_text) if c_tid else ""
+    tdf["requested_by_clean"] = tdf[c_req_by].apply(norm_text) if c_req_by else ""
+    tdf["requested_session_date_clean"] = tdf[c_req_dt].apply(_fmt_t_dt) if c_req_dt else ""
+    tdf["onboarding_date_clean"] = tdf[c_onb_dt].apply(_fmt_t_dt) if c_onb_dt else ""
+    tdf["clean_language"] = tdf[c_lang].apply(norm_lang) if c_lang else "UNKNOWN"
+    tdf["special_instructions_clean"] = tdf[c_inst].apply(norm_text) if c_inst else ""
+    tdf["priority_clean"] = tdf[c_prio].apply(norm_text) if c_prio else "Normal"
+    tdf["ticket_status_clean"] = tdf[c_status].apply(norm_text) if c_status else "New"
+    tdf["remarks_clean"] = tdf[c_remarks].apply(norm_text) if c_remarks else ""
+
+    # Treat ticket items as manual calling items for callers
+    tdf["clean_action"] = "TICKET CALL (MANUAL)"
+    reason_parts = []
+    for r in tdf.itertuples():
+        parts = []
+        if r.requested_session_date_clean:
+            parts.append(f"Req Date: {r.requested_session_date_clean}")
+        if r.requested_by_clean:
+            parts.append(f"By: {r.requested_by_clean}")
+        if r.priority_clean and r.priority_clean.lower() not in {"norrmal", "normal"}:
+            parts.append(f"Priority: {r.priority_clean}")
+        if r.special_instructions_clean and r.special_instructions_clean.lower() not in {"nil", "nil.", "na", "anytime"}:
+            parts.append(r.special_instructions_clean)
+        reason_parts.append(" | ".join(parts) if parts else "Ticket calling request")
+    tdf["clean_reason"] = reason_parts
+    tdf["clean_reporting_dt"] = tdf["requested_session_date_clean"]
+    tdf["session_slot"] = tdf.apply(
+        lambda r: f"Req Session: {r.requested_session_date_clean}" if r.requested_session_date_clean else "Ticket Request",
+        axis=1,
+    )
+    tdf["clean_phone"] = ""
+    tdf["clean_preferred_caller"] = ""
+    tdf["row_uid"] = [
+        f"TKT__{r.clean_identifier or 'NOID'}__R{r.row_order}" for r in tdf.itertuples()
+    ]
+    return tdf
 
 
 def resolve_target_language(raw_lang: str, aliases: Dict[str, str]) -> str:
@@ -1046,8 +1154,21 @@ def _run_assignment(force_fresh: bool = False) -> None:
         if cid and cid in overrides:
             merged.at[idx, "clean_preferred_caller"] = overrides[cid]
 
+    tickets_base_df = st.session_state.get("tickets_loaded_df")
+    if tickets_base_df is not None and not tickets_base_df.empty:
+        merged_tickets = _merge_saved_logs(tickets_base_df)
+        for col in merged.columns:
+            if col not in merged_tickets.columns:
+                merged_tickets[col] = ""
+        for col in merged_tickets.columns:
+            if col not in merged.columns:
+                merged[col] = ""
+        combined_input = pd.concat([merged, merged_tickets], ignore_index=True)
+    else:
+        combined_input = merged
+
     assigned_df, unknown_lang_map = assign_calls_balanced(
-        df=merged,
+        df=combined_input,
         callers_df=callers_df,
         aliases=aliases,
         manual_overrides=overrides,
@@ -1132,7 +1253,9 @@ with tabs[0]:
             if st.session_state["file_sig"] != sig:
                 active_sh = "Manual Calling List" if "Manual Calling List" in load_excel_data(file_bytes)[2] else load_excel_data(file_bytes)[2][0]
                 df_loaded, dups_loaded, sheets_list = load_excel_data(file_bytes, sheet_name=active_sh)
+                t_loaded = load_tickets_data(file_bytes)
                 st.session_state["raw_loaded_df"] = df_loaded
+                st.session_state["tickets_loaded_df"] = t_loaded
                 st.session_state["duplicates_df"] = dups_loaded
                 st.session_state["available_sheets"] = sheets_list
                 st.session_state["file_sig"] = sig
@@ -1161,7 +1284,9 @@ with tabs[0]:
                 )
                 if st.button("Reload Selected Sheet & Re-Balance"):
                     df_loaded, dups_loaded, sheets_now = load_excel_data(file_bytes, sheet_name=chosen_sheet)
+                    t_loaded = load_tickets_data(file_bytes)
                     st.session_state["raw_loaded_df"] = df_loaded
+                    st.session_state["tickets_loaded_df"] = t_loaded
                     st.session_state["duplicates_df"] = dups_loaded
                     st.session_state["available_sheets"] = sheets_now
                     st.session_state["shared_file_name"] = uploaded_file.name
@@ -1330,7 +1455,14 @@ with tabs[1]:
         k6.markdown(f"<div class=\x27kpi-card emerald\x27><div class=\x27kpi-label\x27>Logged / Done</div><div class=\x27kpi-value\x27>{done_cnt}</div></div>", unsafe_allow_html=True)
 
         st.markdown(" ")
-        f1, f2, f3, f4 = st.columns(4)
+        f0, f1, f2, f3, f4 = st.columns([1.0, 1.1, 1.1, 1.1, 1.3])
+        with f0:
+            tab_src_options = sorted(adf["source_tab"].dropna().unique()) if "source_tab" in adf.columns else ["Manual Calling List"]
+            tab_filter = st.multiselect(
+                "Source Tab (Manual / Tickets)",
+                options=tab_src_options,
+                default=[],
+            )
         with f1:
             caller_filter = st.multiselect(
                 "Filter by Caller",
@@ -1353,6 +1485,8 @@ with tabs[1]:
             search_q = st.text_input("Search ID / Name / Phone", placeholder="e.g. P43893 or Chitira")
 
         view_df = adf.copy()
+        if tab_filter and "source_tab" in view_df.columns:
+            view_df = view_df[view_df["source_tab"].isin(tab_filter)]
         if caller_filter:
             view_df = view_df[view_df["assigned_caller"].isin(caller_filter)]
         if action_filter:
@@ -1369,11 +1503,15 @@ with tabs[1]:
             view_df = view_df[mask]
 
         overview_cols = [
+            "source_tab",
             "assigned_caller",
             "clean_identifier",
             "clean_name",
             "clean_language",
             "clean_action",
+            "requested_session_date_clean",
+            "priority_clean",
+            "special_instructions_clean",
             "clean_reason",
             "session_slot",
             "clean_phone",
@@ -1702,6 +1840,39 @@ with tabs[4]:
                 "Language Mix": st.column_config.TextColumn("Language Mix", width="large"),
             },
         )
+
+        if "source_tab" in adf.columns and (adf["source_tab"] == "Tickets").any():
+            t_only = adf[adf["source_tab"] == "Tickets"].copy()
+            st.markdown("---")
+            st.subheader("Tickets Summary — Requested Sessions Date & Caller Load")
+            st.caption("Kis Requested Sessions Date ke liye kitne tickets hain aur kaunse caller ko kitne tickets assign hue:")
+            t_date_vc = (
+                t_only["requested_session_date_clean"]
+                .replace("", "Unspecified Date")
+                .value_counts()
+                .reset_index()
+            )
+            t_date_vc.columns = ["Requested Sessions Date", "Total Tickets"]
+            t_date_vc = t_date_vc.sort_values("Requested Sessions Date")
+
+            t_caller_date = (
+                t_only.assign(
+                    Req_Date=t_only["requested_session_date_clean"].replace("", "Unspecified Date")
+                )
+                .groupby(["Req_Date", "assigned_caller"])
+                .size()
+                .unstack(fill_value=0)
+                .reset_index()
+                .rename(columns={"Req_Date": "Requested Sessions Date"})
+            )
+
+            td1, td2 = st.columns([1.0, 1.6], gap="large")
+            with td1:
+                st.markdown(f"**Total Ticket Rows:** **{len(t_only)}** | **Unique Dates:** **{len(t_date_vc)}**")
+                st.dataframe(t_date_vc, use_container_width=True, hide_index=True, height=260)
+            with td2:
+                st.markdown("**Tickets Distribution Across Callers (By Requested Sessions Date):**")
+                st.dataframe(t_caller_date, use_container_width=True, hide_index=True, height=260)
 
         st.markdown("---")
         c_chart, c_dups = st.columns([1.15, 1.15], gap="large")
