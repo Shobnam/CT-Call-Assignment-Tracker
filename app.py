@@ -472,6 +472,19 @@ def init_db(db_path: str = "call_tracker.db") -> None:
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS shared_workbook (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                file_name TEXT,
+                sheet_name TEXT,
+                sheets_json TEXT,
+                uploaded_at TEXT,
+                data_json TEXT,
+                duplicates_json TEXT
+            )
+            """
+        )
         conn.commit()
 
 
@@ -566,6 +579,67 @@ def load_setting(key: str, default: Any, db_path: str = "call_tracker.db") -> An
         return json.loads(row[0])
     except Exception:
         return default
+
+
+def save_shared_workbook(
+    df: pd.DataFrame,
+    duplicates_df: pd.DataFrame,
+    sheets: List[str],
+    file_name: str,
+    sheet_name: str,
+    db_path: str = "call_tracker.db",
+) -> None:
+    init_db(db_path)
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    data_json = df.to_json(orient="records", date_format="iso")
+    dups_json = duplicates_df.to_json(orient="records", date_format="iso")
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO shared_workbook (
+                id, file_name, sheet_name, sheets_json, uploaded_at, data_json, duplicates_json
+            ) VALUES (1, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                file_name = excluded.file_name,
+                sheet_name = excluded.sheet_name,
+                sheets_json = excluded.sheets_json,
+                uploaded_at = excluded.uploaded_at,
+                data_json = excluded.data_json,
+                duplicates_json = excluded.duplicates_json
+            """,
+            (file_name, sheet_name, json.dumps(sheets), now_str, data_json, dups_json),
+        )
+        conn.commit()
+
+
+def load_shared_workbook(
+    db_path: str = "call_tracker.db",
+) -> Optional[Dict[str, Any]]:
+    init_db(db_path)
+    with sqlite3.connect(db_path) as conn:
+        cur = conn.execute(
+            """
+            SELECT file_name, sheet_name, sheets_json, uploaded_at, data_json, duplicates_json
+            FROM shared_workbook WHERE id = 1
+            """
+        )
+        row = cur.fetchone()
+    if not row or not row[4]:
+        return None
+    try:
+        df_loaded = pd.read_json(io.StringIO(row[4]), orient="records")
+        dups_loaded = pd.read_json(io.StringIO(row[5] or "[]"), orient="records")
+        sheets_list = json.loads(row[2] or "[]")
+        return {
+            "file_name": row[0] or "Shared_Workbook.xlsx",
+            "sheet_name": row[1] or "Manual Calling List",
+            "sheets": sheets_list,
+            "uploaded_at": row[3] or "",
+            "df": df_loaded,
+            "duplicates_df": dups_loaded,
+        }
+    except Exception:
+        return None
 
 
 # --- Export Helpers ---
@@ -862,6 +936,15 @@ def _init_state() -> None:
         st.session_state["available_sheets"] = []
     if "file_sig" not in st.session_state:
         st.session_state["file_sig"] = None
+    if st.session_state.get("raw_loaded_df") is None:
+        shared = load_shared_workbook(DB_PATH)
+        if shared is not None and not shared["df"].empty:
+            st.session_state["raw_loaded_df"] = shared["df"]
+            st.session_state["duplicates_df"] = shared["duplicates_df"]
+            st.session_state["available_sheets"] = shared["sheets"]
+            st.session_state["shared_file_name"] = shared["file_name"]
+            st.session_state["shared_uploaded_at"] = shared["uploaded_at"]
+            _run_assignment(force_fresh=False)
     if "master_data_df" not in st.session_state:
         st.session_state["master_data_df"] = None
     if "master_file_sig" not in st.session_state:
@@ -1005,6 +1088,11 @@ with tabs[0]:
 
     with col_up:
         st.subheader("1. Upload Daily Calling Workbook")
+        if st.session_state.get("shared_file_name"):
+            st.info(
+                f"**Last Uploaded File:** `{st.session_state['shared_file_name']}`  |  "
+                f"**Last Upload Time:** `{st.session_state.get('shared_uploaded_at', '')}`"
+            )
         uploaded_file = st.file_uploader(
             "Upload Excel (.xlsx) containing `Manual Calling List`",
             type=["xlsx"],
@@ -1014,13 +1102,24 @@ with tabs[0]:
             file_bytes = uploaded_file.getvalue()
             sig = (uploaded_file.name, len(file_bytes))
             if st.session_state["file_sig"] != sig:
-                df_loaded, dups_loaded, sheets_list = load_excel_data(file_bytes)
+                active_sh = "Manual Calling List" if "Manual Calling List" in load_excel_data(file_bytes)[2] else load_excel_data(file_bytes)[2][0]
+                df_loaded, dups_loaded, sheets_list = load_excel_data(file_bytes, sheet_name=active_sh)
                 st.session_state["raw_loaded_df"] = df_loaded
                 st.session_state["duplicates_df"] = dups_loaded
                 st.session_state["available_sheets"] = sheets_list
                 st.session_state["file_sig"] = sig
+                st.session_state["shared_file_name"] = uploaded_file.name
+                st.session_state["shared_uploaded_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                save_shared_workbook(
+                    df=df_loaded,
+                    duplicates_df=dups_loaded,
+                    sheets=sheets_list,
+                    file_name=uploaded_file.name,
+                    sheet_name=active_sh,
+                    db_path=DB_PATH,
+                )
                 _run_assignment(force_fresh=False)
-                st.success(f"Loaded `{uploaded_file.name}` ({len(df_loaded)} rows).")
+                st.success(f"Loaded & shared `{uploaded_file.name}` ({len(df_loaded)} rows) for all users.")
 
             if st.session_state["available_sheets"]:
                 chosen_sheet = st.selectbox(
@@ -1033,9 +1132,20 @@ with tabs[0]:
                     ),
                 )
                 if st.button("Reload Selected Sheet & Re-Balance"):
-                    df_loaded, dups_loaded, _ = load_excel_data(file_bytes, sheet_name=chosen_sheet)
+                    df_loaded, dups_loaded, sheets_now = load_excel_data(file_bytes, sheet_name=chosen_sheet)
                     st.session_state["raw_loaded_df"] = df_loaded
                     st.session_state["duplicates_df"] = dups_loaded
+                    st.session_state["available_sheets"] = sheets_now
+                    st.session_state["shared_file_name"] = uploaded_file.name
+                    st.session_state["shared_uploaded_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    save_shared_workbook(
+                        df=df_loaded,
+                        duplicates_df=dups_loaded,
+                        sheets=sheets_now,
+                        file_name=uploaded_file.name,
+                        sheet_name=chosen_sheet,
+                        db_path=DB_PATH,
+                    )
                     _run_assignment(force_fresh=True)
                     st.rerun()
 
