@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import io
 import json
 import sqlite3
@@ -1383,6 +1385,53 @@ with tabs[4]:
     if adf is None or adf.empty:
         st.info("Please upload an Excel workbook in **Tab 1: Upload & Caller Setup** first.")
     else:
+        st.subheader("Caller Assignment & Language Breakdown Table")
+        st.caption("Har caller ko total kitne calls assign hue, Done/Pending kitne hain, aur kaunsi language ke kitne calls aaye:")
+
+        caller_order = [str(r.caller) for r in st.session_state["callers_df"].itertuples()]
+        if "Unassigned" in adf["assigned_caller"].values:
+            caller_order.append("Unassigned")
+
+        all_langs = sorted(adf["resolved_language"].unique())
+
+        breakdown_rows = []
+        for cname in caller_order:
+            sub = adf[adf["assigned_caller"] == cname]
+            tot = len(sub)
+            dn = int(sub["call_outcome"].isin(DONE_OUTCOMES).sum())
+            pd_cnt = tot - dn
+            c_info = st.session_state["callers_df"][st.session_state["callers_df"]["caller"] == cname]
+            avail_txt = str(c_info.iloc[0]["availability"]) if not c_info.empty else "Active"
+            lang_vc = sub["resolved_language"].value_counts().to_dict()
+
+            row_obj = {
+                "Caller": cname,
+                "Availability": avail_txt,
+                "Total Assigned": tot,
+                "Done": dn,
+                "Pending": pd_cnt,
+            }
+            for lg in all_langs:
+                row_obj[lg] = int(lang_vc.get(lg, 0))
+            row_obj["Language Mix"] = ", ".join(f"{k}: {v}" for k, v in lang_vc.items()) if lang_vc else "-"
+            breakdown_rows.append(row_obj)
+
+        breakdown_df = pd.DataFrame(breakdown_rows)
+        st.dataframe(
+            breakdown_df,
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "Caller": st.column_config.TextColumn("Caller", width="medium"),
+                "Availability": st.column_config.TextColumn("Availability", width="medium"),
+                "Total Assigned": st.column_config.NumberColumn("Total Assigned", format="%d", width="small"),
+                "Done": st.column_config.NumberColumn("Done", format="%d", width="small"),
+                "Pending": st.column_config.NumberColumn("Pending", format="%d", width="small"),
+                "Language Mix": st.column_config.TextColumn("Language Mix", width="large"),
+            },
+        )
+
+        st.markdown("---")
         c_chart, c_dups = st.columns([1.15, 1.15], gap="large")
         with c_chart:
             st.subheader("Caller Workload Distribution")
