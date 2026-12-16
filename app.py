@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 import io
 import json
 import sqlite3
@@ -1127,67 +1125,20 @@ with tabs[1]:
 
 
 # ==============================================================================
-# TAB 3: CALLER QUEUES (PREMIUM SUMMARY MATRIX + COMPACT TABLE + DETAIL VIEW)
+# TAB 3: CALLER QUEUES (COMPACT TABLE + FULL PATIENT CONTEXT DETAIL VIEW)
 # ==============================================================================
 with tabs[2]:
     adf = st.session_state.get("assigned_df")
     if adf is None or adf.empty:
         st.info("Please upload an Excel workbook in **Tab 1: Upload & Caller Setup** first.")
     else:
-        st.markdown("### Caller Assignment & Language Summary")
-        st.caption("Har caller ka Total Assigned, Done, Pending aur Language-wise count ek hi premium table mein:")
-
-        # Build premium caller x language matrix table
-        caller_order = [str(r.caller) for r in st.session_state["callers_df"].itertuples()]
+        caller_tabs_list = [str(r.caller) for r in st.session_state["callers_df"].itertuples()]
         if "Unassigned" in adf["assigned_caller"].values:
-            caller_order.append("Unassigned")
+            caller_tabs_list.append("Unassigned")
 
-        summary_records = []
-        for cname in caller_order:
-            sub = adf[adf["assigned_caller"] == cname]
-            tot = len(sub)
-            dn = int(sub["call_outcome"].isin(DONE_OUTCOMES).sum())
-            pd_cnt = tot - dn
-            lang_counts = sub["resolved_language"].value_counts().to_dict()
-            lang_str = ", ".join(f"{k}: {v}" for k, v in lang_counts.items()) if lang_counts else "-"
-            c_info = st.session_state["callers_df"][st.session_state["callers_df"]["caller"] == cname]
-            avail_txt = str(c_info.iloc[0]["availability"]) if not c_info.empty else "Active"
-            summary_records.append(
-                {
-                    "Caller": cname,
-                    "Status": avail_txt,
-                    "Total": tot,
-                    "Done": dn,
-                    "Pending": pd_cnt,
-                    "Languages Assigned": lang_str,
-                }
-            )
-
-        matrix_df = pd.DataFrame(summary_records)
-        st.dataframe(
-            matrix_df,
-            use_container_width=True,
-            hide_index=True,
-            column_config={
-                "Caller": st.column_config.TextColumn("Caller", width="medium"),
-                "Status": st.column_config.TextColumn("Status", width="medium"),
-                "Total": st.column_config.ProgressColumn(
-                    "Total",
-                    format="%d",
-                    min_value=0,
-                    max_value=max(int(matrix_df["Total"].max()), 1),
-                    width="small",
-                ),
-                "Done": st.column_config.NumberColumn("Done", format="%d", width="small"),
-                "Pending": st.column_config.NumberColumn("Pending", format="%d", width="small"),
-                "Languages Assigned": st.column_config.TextColumn("Languages Assigned", width="large"),
-            },
-        )
-
-        st.markdown("---")
         selected_caller = st.radio(
             "Select Caller Queue",
-            options=caller_order,
+            options=caller_tabs_list,
             horizontal=True,
             key="caller_queue_selector",
         )
@@ -1205,7 +1156,7 @@ with tabs[2]:
             st.progress(min(max(c_done / c_total, 0.0), 1.0), text=f"Completion: {c_done}/{c_total}")
 
         # Quick filter inside caller queue
-        qf1, qf2, qf3 = st.columns([1.1, 1.1, 1.8])
+        qf1, qf2 = st.columns([1.2, 2.0])
         with qf1:
             q_act_filter = st.multiselect(
                 "Filter Final Action",
@@ -1214,13 +1165,6 @@ with tabs[2]:
                 key=f"q_act_{selected_caller}",
             )
         with qf2:
-            q_lang_filter = st.multiselect(
-                "Filter Language",
-                options=sorted(q_df["resolved_language"].unique()),
-                default=[],
-                key=f"q_lang_{selected_caller}",
-            )
-        with qf3:
             q_search = st.text_input(
                 "Search Identifier / Patient Name",
                 key=f"q_search_{selected_caller}",
@@ -1229,8 +1173,6 @@ with tabs[2]:
         disp_df = q_df.copy()
         if q_act_filter:
             disp_df = disp_df[disp_df["clean_action"].isin(q_act_filter)]
-        if q_lang_filter:
-            disp_df = disp_df[disp_df["resolved_language"].isin(q_lang_filter)]
         if q_search.strip():
             qs = q_search.strip().lower()
             disp_df = disp_df[
@@ -1238,103 +1180,29 @@ with tabs[2]:
                 | disp_df["clean_name"].str.lower().str.contains(qs, na=False)
             ]
 
-        # Premium editable queue table with required columns + Final Action Reason + Call Outcome + Comment
-        st.markdown("#### Caller Queue (Premium Editable Table)")
-        st.caption("Table mein seedha `Call Outcome` aur `Comment` edit karke **Save Table Changes** dabaa sakti ho:")
-
-        editor_source = disp_df[
-            [
-                "row_uid",
-                "clean_identifier",
-                "clean_name",
-                "resolved_language",
-                "clean_action",
-                "clean_reason",
-                "session_slot",
-                "clean_phone",
-                "call_outcome",
-                "comment",
-            ]
-        ].rename(
-            columns={
-                "clean_identifier": "Identifier",
-                "clean_name": "Patient Name",
-                "resolved_language": "Language",
-                "clean_action": "Final Action",
-                "clean_reason": "Final Action Reason",
-                "session_slot": "Session / Slot",
-                "clean_phone": "Phone",
-                "call_outcome": "Call Outcome",
-                "comment": "Comment",
-            }
-        )
-
-        edited_queue = st.data_editor(
-            editor_source,
+        # Compact table with required columns + Final Action Reason + Call Outcome + Comment
+        compact_cols = [
+            "row_uid",
+            "clean_identifier",
+            "clean_name",
+            "clean_language",
+            "clean_action",
+            "clean_reason",
+            "session_slot",
+            "clean_phone",
+            "call_outcome",
+            "comment",
+        ]
+        st.markdown("#### Caller Queue (Compact View)")
+        st.dataframe(
+            disp_df[compact_cols].drop(columns=["row_uid"]),
             use_container_width=True,
             hide_index=True,
-            height=320,
-            disabled=[
-                "row_uid",
-                "Identifier",
-                "Patient Name",
-                "Language",
-                "Final Action",
-                "Final Action Reason",
-                "Session / Slot",
-                "Phone",
-            ],
-            column_config={
-                "row_uid": None,
-                "Identifier": st.column_config.TextColumn("Identifier", width="small"),
-                "Patient Name": st.column_config.TextColumn("Patient Name", width="medium"),
-                "Language": st.column_config.TextColumn("Language", width="small"),
-                "Final Action": st.column_config.TextColumn("Final Action", width="medium"),
-                "Final Action Reason": st.column_config.TextColumn("Final Action Reason", width="large"),
-                "Session / Slot": st.column_config.TextColumn("Session / Slot", width="medium"),
-                "Phone": st.column_config.TextColumn("Phone", width="small"),
-                "Call Outcome": st.column_config.SelectboxColumn(
-                    "Call Outcome",
-                    options=CALL_OUTCOMES,
-                    required=True,
-                    width="medium",
-                ),
-                "Comment": st.column_config.TextColumn("Comment", width="large"),
-            },
-            key=f"queue_editor_{selected_caller}",
+            height=300,
         )
 
-        if st.button("Save Table Changes", type="primary", key=f"save_tbl_{selected_caller}"):
-            saved_n = 0
-            orig_map = {r.row_uid: r for r in disp_df.itertuples()}
-            for er in edited_queue.itertuples():
-                uid = er.row_uid
-                orig = orig_map.get(uid)
-                if orig is None:
-                    continue
-                new_out = str(er._9 or "Pending")
-                new_cmt = str(er.Comment or "").strip()
-                if new_out != str(orig.call_outcome) or new_cmt != str(orig.comment or "").strip():
-                    save_call_log(
-                        row_uid=uid,
-                        identifier=str(orig.clean_identifier),
-                        assigned_caller=str(orig.assigned_caller),
-                        reassigned_from=str(getattr(orig, "reassigned_from", "") or ""),
-                        call_outcome=new_out,
-                        comment=new_cmt,
-                        next_call_date=str(getattr(orig, "next_call_date", "") or ""),
-                        db_path=DB_PATH,
-                    )
-                    saved_n += 1
-            if saved_n > 0:
-                _run_assignment(force_fresh=False)
-                st.success(f"Updated {saved_n} queue row(s)!")
-                st.rerun()
-            else:
-                st.info("No outcome/comment changes detected in table.")
-
         st.markdown("---")
-        st.markdown("#### Inspect Complete 25-Field Identifier Context")
+        st.markdown("#### Update Outcome / Comment & View Complete Identifier Context")
         if disp_df.empty:
             st.caption("No matching records in current filter.")
         else:
@@ -1343,31 +1211,81 @@ with tabs[2]:
                 for r in disp_df.itertuples()
             }
             picked_label = st.selectbox(
-                "Select Identifier to Inspect Full Details",
+                "Select Identifier to Log Action & Inspect Full Details",
                 options=list(row_options.keys()),
                 key=f"pick_row_{selected_caller}",
             )
             picked_uid = row_options[picked_label]
             rec_row = adf[adf["row_uid"] == picked_uid].iloc[0]
 
-            st.markdown("<div class='detail-box'>", unsafe_allow_html=True)
-            st.markdown(
-                f"**Identifier:** `{rec_row['clean_identifier']}` &nbsp;|&nbsp; "
-                f"**Patient:** {rec_row['clean_name']} &nbsp;|&nbsp; "
-                f"**Language:** `{rec_row['resolved_language']}`",
-            )
-            st.markdown(
-                f"{render_action_badge(str(rec_row['clean_action']))} "
-                f"**Reason:** {rec_row['clean_reason']}",
-                unsafe_allow_html=True,
-            )
-            st.markdown("---")
-            all_25_dict = {col: rec_row.get(col, "") for col in EXPECTED_25_COLUMNS}
-            ctx_df = pd.DataFrame(
-                [{"Field": k, "Value": "" if pd.isna(v) else str(v)} for k, v in all_25_dict.items()]
-            )
-            st.dataframe(ctx_df, use_container_width=True, hide_index=True, height=300)
-            st.markdown("</div>", unsafe_allow_html=True)
+            left_ctx, right_form = st.columns([1.35, 1.0], gap="large")
+
+            with left_ctx:
+                st.markdown("<div class='detail-box'>", unsafe_allow_html=True)
+                st.markdown(
+                    f"**Identifier:** `{rec_row['clean_identifier']}` &nbsp;|&nbsp; "
+                    f"**Patient:** {rec_row['clean_name']} &nbsp;|&nbsp; "
+                    f"**Language:** `{rec_row['clean_language']}`",
+                )
+                st.markdown(
+                    f"{render_action_badge(str(rec_row['clean_action']))} "
+                    f"**Reason:** {rec_row['clean_reason']}",
+                    unsafe_allow_html=True,
+                )
+                st.markdown("---")
+                # Full 25-column context grid
+                all_25_dict = {col: rec_row.get(col, "") for col in EXPECTED_25_COLUMNS}
+                ctx_df = pd.DataFrame(
+                    [{"Field": k, "Value": "" if pd.isna(v) else str(v)} for k, v in all_25_dict.items()]
+                )
+                st.dataframe(ctx_df, use_container_width=True, hide_index=True, height=320)
+                st.markdown("</div>", unsafe_allow_html=True)
+
+            with right_form:
+                st.markdown("<div class='detail-box'>", unsafe_allow_html=True)
+                st.markdown("**Log Call Outcome & Comment**")
+                cur_outcome = str(rec_row.get("call_outcome") or "Pending")
+                out_idx = CALL_OUTCOMES.index(cur_outcome) if cur_outcome in CALL_OUTCOMES else 0
+                new_outcome = st.selectbox(
+                    "Call Outcome",
+                    options=CALL_OUTCOMES,
+                    index=out_idx,
+                    key=f"outcome_{picked_uid}",
+                )
+                new_comment = st.text_area(
+                    "Comment",
+                    value=str(rec_row.get("comment") or ""),
+                    height=110,
+                    placeholder="Enter call notes, callback time, reschedule details, etc.",
+                    key=f"comment_{picked_uid}",
+                )
+                next_dt_str = ""
+                if new_outcome == "Callback":
+                    next_dt_str = st.text_input(
+                        "Next Call Date / Time",
+                        value=str(rec_row.get("next_call_date") or ""),
+                        placeholder="e.g. 2026-12-17 17:00",
+                        key=f"nextdt_{picked_uid}",
+                    )
+
+                if st.button("Save Call Entry", type="primary", key=f"save_entry_{picked_uid}"):
+                    if new_outcome == "Callback" and not new_comment.strip():
+                        st.error("Please enter a comment when outcome is `Callback`.")
+                    else:
+                        save_call_log(
+                            row_uid=picked_uid,
+                            identifier=str(rec_row["clean_identifier"]),
+                            assigned_caller=str(rec_row["assigned_caller"]),
+                            reassigned_from=str(rec_row.get("reassigned_from") or ""),
+                            call_outcome=new_outcome,
+                            comment=new_comment.strip(),
+                            next_call_date=next_dt_str.strip(),
+                            db_path=DB_PATH,
+                        )
+                        _run_assignment(force_fresh=False)
+                        st.success(f"Saved entry for `{rec_row['clean_identifier']}`.")
+                        st.rerun()
+                st.markdown("</div>", unsafe_allow_html=True)
 
 
 # ==============================================================================
