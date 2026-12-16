@@ -134,7 +134,14 @@ def norm_text(val: Any) -> str:
 
 def norm_lang(val: Any) -> str:
     s = norm_text(val).upper()
-    if not s or s in {"0", "0.0", "UNKNOWN", "N/A", "NA"}:
+    if not s or s in {"0", "0.0", "UNKNOWN", "N/A", "NA", "NONE"}:
+        return "UNKNOWN"
+    # If "A / B" or "A/B" style language is provided, take the first language
+    if "/" in s:
+        parts = [p.strip() for p in s.split("/") if p.strip()]
+        if parts:
+            s = parts[0]
+    if not s or s in {"0", "0.0", "UNKNOWN", "N/A", "NA", "NONE"}:
         return "UNKNOWN"
     return s
 
@@ -170,6 +177,17 @@ def load_excel_data(
     df["clean_status"] = df["engagement_status"].apply(lambda x: norm_text(x) or "UNKNOWN")
     df["clean_name"] = df["patient_name"].apply(lambda x: norm_text(x) or "Unknown Patient")
     df["clean_phone"] = df["all_phone_numbers"].apply(norm_text)
+
+    # Optional Preferred Caller column support from sheet/add-on
+    pref_col_candidates = [
+        c for c in raw_df.columns
+        if str(c).strip().lower() in {"preferred_caller", "preferred caller", "caller_override"}
+    ]
+    if pref_col_candidates:
+        pcol = pref_col_candidates[0]
+        df["clean_preferred_caller"] = raw_df[pcol].apply(norm_text)
+    else:
+        df["clean_preferred_caller"] = ""
 
     def _fmt_dt(val: Any) -> str:
         if val is None or (isinstance(val, float) and pd.isna(val)):
@@ -215,6 +233,9 @@ def resolve_target_language(raw_lang: str, aliases: Dict[str, str]) -> str:
         if norm_lang(k) != "UNKNOWN" and norm_lang(v) != "UNKNOWN"
     }
     lang = norm_lang(raw_lang)
+    # Built-in Punjabi -> Hindi rule
+    if "PUNJABI" in lang:
+        lang = "HINDI"
     visited = set()
     while lang in cleaned_aliases and lang not in visited:
         visited.add(lang)
@@ -242,9 +263,14 @@ def assign_calls_balanced(
     locked_row_uids: Optional[set] = None,
 ) -> Tuple[pd.DataFrame, Dict[str, List[str]]]:
     """
-    Assigns all rows in df to active callers using language priority tiers (1..4)
-    and equal load balancing, while preserving sticky assignments for already-logged/locked rows.
-    Returns (assigned_df, unknown_languages_by_lang).
+    Assigns rows in sequence following:
+    1) Sticky rule: if ID/row has an entry in today's Activity Log (locked_row_uids), keep that caller.
+    2) Preferred Caller: if given in ADD ON / Preferred Caller column (or manual override), assign that caller if active.
+    3) Eligible callers: callers whose Primary/Secondary 1/Tertiary/Quaternary has patient language and status is Available/active;
+       if no language match exists, all active Available callers become eligible.
+    4) Lowest load: minimum current assigned count (equivalent to COUNTIF up to previous row) among eligible callers.
+    5) Tie-break: highest language rank (Primary=1 < Secondary 1=2 < Tertiary=3 < Quaternary=4; no-match=99);
+       if no eligible caller exists at all, "Unassigned".
     """
     manual_overrides = manual_overrides or {}
     existing_assignments = existing_assignments or {}
@@ -255,6 +281,7 @@ def assign_calls_balanced(
         for r in callers_df.itertuples()
         if is_caller_active(str(r.availability))
     ]
+    active_by_name_lower = {str(c["caller"]).strip().lower(): c["caller"] for c in active_callers}
     active_names = [c["caller"] for c in active_callers]
     load_counts: Dict[str, int] = {name: 0 for name in active_names}
 
@@ -269,61 +296,65 @@ def assign_calls_balanced(
         resolved_lang = resolve_target_language(raw_lang, aliases)
         resolved_lang_list.append(resolved_lang)
 
-        # Sticky preservation for rows that already have outcomes/comments or are locked
+        # 1) Sticky rule: if today's Activity Log has an entry for this row/ID, keep that caller
         prev_caller = existing_assignments.get(uid, "")
         if uid in locked_row_uids and prev_caller in active_names:
             assigned_caller_list.append(prev_caller)
             load_counts[prev_caller] += 1
-            match_reason_list.append(f"Sticky (Logged) -> {prev_caller}")
+            match_reason_list.append(f"Sticky (Activity Log) -> {prev_caller}")
             continue
 
-        # Manual override from UI "Ask / Assign" for specific language or row
-        if uid in manual_overrides and manual_overrides[uid] in active_names:
-            chosen = manual_overrides[uid]
-            assigned_caller_list.append(chosen)
-            load_counts[chosen] += 1
-            match_reason_list.append(f"Manual Override -> {chosen}")
-            continue
-
-        if resolved_lang in manual_overrides and manual_overrides[resolved_lang] in active_names:
-            chosen = manual_overrides[resolved_lang]
-            assigned_caller_list.append(chosen)
-            load_counts[chosen] += 1
-            match_reason_list.append(f"Language Ask Rule ({resolved_lang}) -> {chosen}")
-            continue
+        # 2) Preferred Caller from ADD ON / Preferred Caller column or manual override
+        pref_raw = norm_text(getattr(row, "clean_preferred_caller", "") or manual_overrides.get(uid, "") or manual_overrides.get(resolved_lang, ""))
+        if pref_raw:
+            matched_pref = active_by_name_lower.get(pref_raw.lower())
+            if matched_pref:
+                assigned_caller_list.append(matched_pref)
+                load_counts[matched_pref] += 1
+                match_reason_list.append(f"Preferred Caller -> {matched_pref}")
+                continue
 
         if not active_callers:
             assigned_caller_list.append("Unassigned")
             match_reason_list.append("No active caller available")
             continue
 
-        # Search tiers 1 (Primary) -> 4 (Quaternary)
-        chosen_caller: Optional[str] = None
-        chosen_tier: Optional[int] = None
-        for tier in range(1, 5):
-            candidates = [
-                c["caller"]
-                for c in active_callers
-                if _caller_language_tier(c, resolved_lang) == tier
-            ]
-            if candidates:
-                # Pick candidate with minimum current load; tie-break by candidate order
-                chosen_caller = min(candidates, key=lambda name: load_counts.get(name, 0))
-                chosen_tier = tier
-                break
+        # 3) Eligible callers: language in Primary/Secondary 1/Tertiary/Quaternary & active
+        matched_candidates: List[Tuple[str, int]] = []
+        for c in active_callers:
+            tier = _caller_language_tier(c, resolved_lang)
+            if tier is not None:
+                matched_candidates.append((c["caller"], tier))
 
-        if chosen_caller is not None:
+        if matched_candidates:
+            # Lowest current load among language-matched callers; tie-break by best language rank (1..4)
+            min_load = min(load_counts.get(name, 0) for name, _ in matched_candidates)
+            lowest_pool = [
+                (name, tier)
+                for name, tier in matched_candidates
+                if load_counts.get(name, 0) == min_load
+            ]
+            chosen_caller, chosen_tier = min(lowest_pool, key=lambda item: (item[1], active_names.index(item[0])))
             assigned_caller_list.append(chosen_caller)
             load_counts[chosen_caller] += 1
             tier_labels = {1: "Primary", 2: "Secondary 1", 3: "Tertiary", 4: "Quaternary"}
             alias_note = f" (from {raw_lang})" if resolved_lang != raw_lang else ""
             match_reason_list.append(
-                f"{tier_labels.get(chosen_tier, chosen_tier)} Match [{resolved_lang}{alias_note}]"
+                f"{tier_labels.get(chosen_tier, chosen_tier)} Match [{resolved_lang}{alias_note}] (Load={min_load})"
             )
         else:
-            assigned_caller_list.append("Unassigned")
-            match_reason_list.append(f"No matching caller for {resolved_lang}")
-            unknown_lang_ids.setdefault(resolved_lang, []).append(row.clean_identifier or uid)
+            # No language match -> all active callers become eligible; pick lowest load, tie-break by order
+            min_load = min(load_counts.get(name, 0) for name in active_names)
+            fallback_pool = [name for name in active_names if load_counts.get(name, 0) == min_load]
+            chosen_caller = fallback_pool[0] if fallback_pool else "Unassigned"
+            if chosen_caller != "Unassigned":
+                assigned_caller_list.append(chosen_caller)
+                load_counts[chosen_caller] += 1
+                match_reason_list.append(f"Fallback Balanced [{resolved_lang}] (Load={min_load})")
+            else:
+                assigned_caller_list.append("Unassigned")
+                match_reason_list.append(f"No matching caller for {resolved_lang}")
+                unknown_lang_ids.setdefault(resolved_lang, []).append(row.clean_identifier or uid)
 
     out = df.copy()
     out["resolved_language"] = resolved_lang_list
@@ -776,6 +807,14 @@ def _run_assignment(force_fresh: bool = False) -> None:
             if has_log and caller_cand:
                 locked_uids.add(r.row_uid)
 
+    # Apply identifier-level preferred caller overrides if provided
+    if "clean_preferred_caller" not in merged.columns:
+        merged["clean_preferred_caller"] = ""
+    for idx in merged.index:
+        cid = str(merged.at[idx, "clean_identifier"] or "")
+        if cid and cid in overrides:
+            merged.at[idx, "clean_preferred_caller"] = overrides[cid]
+
     assigned_df, unknown_lang_map = assign_calls_balanced(
         df=merged,
         callers_df=callers_df,
@@ -973,6 +1012,39 @@ with tabs[0]:
                 _run_assignment(force_fresh=False)
                 st.rerun()
 
+        st.markdown("---")
+        st.subheader("4. Preferred Caller (ADD ON)")
+        st.caption(
+            "Agar sheet mein `preferred_caller` column hai ya yahan `IDENTIFIER,CALLER` (one per line) dena hai, "
+            "toh wahi caller assign hoga (agar active hai)."
+        )
+        pref_text_default = "\n".join(
+            f"{k},{v}" for k, v in st.session_state["manual_overrides"].items()
+            if k not in st.session_state["lang_aliases"]
+        )
+        pref_text = st.text_area(
+            "Preferred Caller Overrides (`ID,CallerName`)",
+            value=pref_text_default,
+            height=90,
+            placeholder="P43893,Likhitha\nP64375,Anmol",
+            key="preferred_caller_addon_input",
+        )
+        if st.button("Apply Preferred Caller Add-On"):
+            updated_ov = {
+                k: v for k, v in st.session_state["manual_overrides"].items()
+                if k in st.session_state["lang_aliases"]
+            }
+            for line in pref_text.splitlines():
+                if "," in line:
+                    pid, pcaller = [x.strip() for x in line.split(",", 1)]
+                    if pid and pcaller:
+                        updated_ov[norm_id(pid)] = pcaller
+            st.session_state["manual_overrides"] = updated_ov
+            save_setting("manual_overrides", updated_ov, DB_PATH)
+            _run_assignment(force_fresh=False)
+            st.success("Preferred Caller Add-On applied!")
+            st.rerun()
+
 
 # ==============================================================================
 # TAB 2: TODAY'S ASSIGNMENT OVERVIEW
@@ -1055,20 +1127,79 @@ with tabs[1]:
 
 
 # ==============================================================================
-# TAB 3: CALLER QUEUES (COMPACT TABLE + FULL PATIENT CONTEXT DETAIL VIEW)
+# TAB 3: CALLER QUEUES (PREMIUM SUMMARY MATRIX + COMPACT TABLE + DETAIL VIEW)
 # ==============================================================================
 with tabs[2]:
     adf = st.session_state.get("assigned_df")
     if adf is None or adf.empty:
         st.info("Please upload an Excel workbook in **Tab 1: Upload & Caller Setup** first.")
     else:
-        caller_tabs_list = [str(r.caller) for r in st.session_state["callers_df"].itertuples()]
-        if "Unassigned" in adf["assigned_caller"].values:
-            caller_tabs_list.append("Unassigned")
+        st.markdown("### Caller Assignment & Language Summary")
+        st.caption("Har caller ka Total Assigned, Done, Pending aur Language-wise count ek hi premium table mein:")
 
+        # Build premium caller x language matrix table
+        caller_order = [str(r.caller) for r in st.session_state["callers_df"].itertuples()]
+        if "Unassigned" in adf["assigned_caller"].values:
+            caller_order.append("Unassigned")
+
+        summary_records = []
+        for cname in caller_order:
+            sub = adf[adf["assigned_caller"] == cname]
+            tot = len(sub)
+            dn = int(sub["call_outcome"].isin(DONE_OUTCOMES).sum())
+            pd_cnt = tot - dn
+            lang_counts = sub["resolved_language"].value_counts().to_dict()
+            lang_str = ", ".join(f"{k}: {v}" for k, v in lang_counts.items()) if lang_counts else "-"
+            c_info = st.session_state["callers_df"][st.session_state["callers_df"]["caller"] == cname]
+            avail_txt = str(c_info.iloc[0]["availability"]) if not c_info.empty else "Active"
+            summary_records.append(
+                {
+                    "Caller": cname,
+                    "Status": avail_txt,
+                    "Total": tot,
+                    "Done": dn,
+                    "Pending": pd_cnt,
+                    "Languages Assigned": lang_str,
+                }
+            )
+
+        matrix_df = pd.DataFrame(summary_records)
+        styled_matrix = (
+            matrix_df.style.set_properties(
+                **{
+                    "background-color": "#FFFFFF",
+                    "color": "#1E293B",
+                    "border-color": "#E2E8F0",
+                    "font-size": "13px",
+                }
+            )
+            .set_table_styles(
+                [
+                    {
+                        "selector": "th",
+                        "props": [
+                            ("background-color", "#0F4C5C"),
+                            ("color", "#FFFFFF"),
+                            ("font-weight", "600"),
+                            ("border-color", "#0F4C5C"),
+                            ("padding", "8px 12px"),
+                        ],
+                    },
+                    {
+                        "selector": "td",
+                        "props": [("padding", "8px 12px")],
+                    },
+                ]
+            )
+            .background_gradient(subset=["Total"], cmap="Teal")
+            .format({"Total": "{:d}", "Done": "{:d}", "Pending": "{:d}"})
+        )
+        st.dataframe(styled_matrix, use_container_width=True, hide_index=True)
+
+        st.markdown("---")
         selected_caller = st.radio(
             "Select Caller Queue",
-            options=caller_tabs_list,
+            options=caller_order,
             horizontal=True,
             key="caller_queue_selector",
         )
@@ -1086,7 +1217,7 @@ with tabs[2]:
             st.progress(min(max(c_done / c_total, 0.0), 1.0), text=f"Completion: {c_done}/{c_total}")
 
         # Quick filter inside caller queue
-        qf1, qf2 = st.columns([1.2, 2.0])
+        qf1, qf2, qf3 = st.columns([1.1, 1.1, 1.8])
         with qf1:
             q_act_filter = st.multiselect(
                 "Filter Final Action",
@@ -1095,6 +1226,13 @@ with tabs[2]:
                 key=f"q_act_{selected_caller}",
             )
         with qf2:
+            q_lang_filter = st.multiselect(
+                "Filter Language",
+                options=sorted(q_df["resolved_language"].unique()),
+                default=[],
+                key=f"q_lang_{selected_caller}",
+            )
+        with qf3:
             q_search = st.text_input(
                 "Search Identifier / Patient Name",
                 key=f"q_search_{selected_caller}",
@@ -1103,6 +1241,8 @@ with tabs[2]:
         disp_df = q_df.copy()
         if q_act_filter:
             disp_df = disp_df[disp_df["clean_action"].isin(q_act_filter)]
+        if q_lang_filter:
+            disp_df = disp_df[disp_df["resolved_language"].isin(q_lang_filter)]
         if q_search.strip():
             qs = q_search.strip().lower()
             disp_df = disp_df[
@@ -1110,29 +1250,103 @@ with tabs[2]:
                 | disp_df["clean_name"].str.lower().str.contains(qs, na=False)
             ]
 
-        # Compact table with required columns + Final Action Reason + Call Outcome + Comment
-        compact_cols = [
-            "row_uid",
-            "clean_identifier",
-            "clean_name",
-            "clean_language",
-            "clean_action",
-            "clean_reason",
-            "session_slot",
-            "clean_phone",
-            "call_outcome",
-            "comment",
-        ]
-        st.markdown("#### Caller Queue (Compact View)")
-        st.dataframe(
-            disp_df[compact_cols].drop(columns=["row_uid"]),
-            use_container_width=True,
-            hide_index=True,
-            height=300,
+        # Premium editable queue table with required columns + Final Action Reason + Call Outcome + Comment
+        st.markdown("#### Caller Queue (Premium Editable Table)")
+        st.caption("Table mein seedha `Call Outcome` aur `Comment` edit karke **Save Table Changes** dabaa sakti ho:")
+
+        editor_source = disp_df[
+            [
+                "row_uid",
+                "clean_identifier",
+                "clean_name",
+                "resolved_language",
+                "clean_action",
+                "clean_reason",
+                "session_slot",
+                "clean_phone",
+                "call_outcome",
+                "comment",
+            ]
+        ].rename(
+            columns={
+                "clean_identifier": "Identifier",
+                "clean_name": "Patient Name",
+                "resolved_language": "Language",
+                "clean_action": "Final Action",
+                "clean_reason": "Final Action Reason",
+                "session_slot": "Session / Slot",
+                "clean_phone": "Phone",
+                "call_outcome": "Call Outcome",
+                "comment": "Comment",
+            }
         )
 
+        edited_queue = st.data_editor(
+            editor_source,
+            use_container_width=True,
+            hide_index=True,
+            height=320,
+            disabled=[
+                "row_uid",
+                "Identifier",
+                "Patient Name",
+                "Language",
+                "Final Action",
+                "Final Action Reason",
+                "Session / Slot",
+                "Phone",
+            ],
+            column_config={
+                "row_uid": None,
+                "Identifier": st.column_config.TextColumn("Identifier", width="small"),
+                "Patient Name": st.column_config.TextColumn("Patient Name", width="medium"),
+                "Language": st.column_config.TextColumn("Language", width="small"),
+                "Final Action": st.column_config.TextColumn("Final Action", width="medium"),
+                "Final Action Reason": st.column_config.TextColumn("Final Action Reason", width="large"),
+                "Session / Slot": st.column_config.TextColumn("Session / Slot", width="medium"),
+                "Phone": st.column_config.TextColumn("Phone", width="small"),
+                "Call Outcome": st.column_config.SelectboxColumn(
+                    "Call Outcome",
+                    options=CALL_OUTCOMES,
+                    required=True,
+                    width="medium",
+                ),
+                "Comment": st.column_config.TextColumn("Comment", width="large"),
+            },
+            key=f"queue_editor_{selected_caller}",
+        )
+
+        if st.button("Save Table Changes", type="primary", key=f"save_tbl_{selected_caller}"):
+            saved_n = 0
+            orig_map = {r.row_uid: r for r in disp_df.itertuples()}
+            for er in edited_queue.itertuples():
+                uid = er.row_uid
+                orig = orig_map.get(uid)
+                if orig is None:
+                    continue
+                new_out = str(er._9 or "Pending")
+                new_cmt = str(er.Comment or "").strip()
+                if new_out != str(orig.call_outcome) or new_cmt != str(orig.comment or "").strip():
+                    save_call_log(
+                        row_uid=uid,
+                        identifier=str(orig.clean_identifier),
+                        assigned_caller=str(orig.assigned_caller),
+                        reassigned_from=str(getattr(orig, "reassigned_from", "") or ""),
+                        call_outcome=new_out,
+                        comment=new_cmt,
+                        next_call_date=str(getattr(orig, "next_call_date", "") or ""),
+                        db_path=DB_PATH,
+                    )
+                    saved_n += 1
+            if saved_n > 0:
+                _run_assignment(force_fresh=False)
+                st.success(f"Updated {saved_n} queue row(s)!")
+                st.rerun()
+            else:
+                st.info("No outcome/comment changes detected in table.")
+
         st.markdown("---")
-        st.markdown("#### Update Outcome / Comment & View Complete Identifier Context")
+        st.markdown("#### Inspect Complete 25-Field Identifier Context")
         if disp_df.empty:
             st.caption("No matching records in current filter.")
         else:
@@ -1141,81 +1355,31 @@ with tabs[2]:
                 for r in disp_df.itertuples()
             }
             picked_label = st.selectbox(
-                "Select Identifier to Log Action & Inspect Full Details",
+                "Select Identifier to Inspect Full Details",
                 options=list(row_options.keys()),
                 key=f"pick_row_{selected_caller}",
             )
             picked_uid = row_options[picked_label]
             rec_row = adf[adf["row_uid"] == picked_uid].iloc[0]
 
-            left_ctx, right_form = st.columns([1.35, 1.0], gap="large")
-
-            with left_ctx:
-                st.markdown("<div class=\x27detail-box\x27>", unsafe_allow_html=True)
-                st.markdown(
-                    f"**Identifier:** `{rec_row['clean_identifier']}` &nbsp;|&nbsp; "
-                    f"**Patient:** {rec_row['clean_name']} &nbsp;|&nbsp; "
-                    f"**Language:** `{rec_row['clean_language']}`",
-                )
-                st.markdown(
-                    f"{render_action_badge(str(rec_row['clean_action']))} "
-                    f"**Reason:** {rec_row['clean_reason']}",
-                    unsafe_allow_html=True,
-                )
-                st.markdown("---")
-                # Full 25-column context grid
-                all_25_dict = {col: rec_row.get(col, "") for col in EXPECTED_25_COLUMNS}
-                ctx_df = pd.DataFrame(
-                    [{"Field": k, "Value": "" if pd.isna(v) else str(v)} for k, v in all_25_dict.items()]
-                )
-                st.dataframe(ctx_df, use_container_width=True, hide_index=True, height=320)
-                st.markdown("</div>", unsafe_allow_html=True)
-
-            with right_form:
-                st.markdown("<div class=\x27detail-box\x27>", unsafe_allow_html=True)
-                st.markdown("**Log Call Outcome & Comment**")
-                cur_outcome = str(rec_row.get("call_outcome") or "Pending")
-                out_idx = CALL_OUTCOMES.index(cur_outcome) if cur_outcome in CALL_OUTCOMES else 0
-                new_outcome = st.selectbox(
-                    "Call Outcome",
-                    options=CALL_OUTCOMES,
-                    index=out_idx,
-                    key=f"outcome_{picked_uid}",
-                )
-                new_comment = st.text_area(
-                    "Comment",
-                    value=str(rec_row.get("comment") or ""),
-                    height=110,
-                    placeholder="Enter call notes, callback time, reschedule details, etc.",
-                    key=f"comment_{picked_uid}",
-                )
-                next_dt_str = ""
-                if new_outcome == "Callback":
-                    next_dt_str = st.text_input(
-                        "Next Call Date / Time",
-                        value=str(rec_row.get("next_call_date") or ""),
-                        placeholder="e.g. 2026-12-17 17:00",
-                        key=f"nextdt_{picked_uid}",
-                    )
-
-                if st.button("Save Call Entry", type="primary", key=f"save_entry_{picked_uid}"):
-                    if new_outcome == "Callback" and not new_comment.strip():
-                        st.error("Please enter a comment when outcome is `Callback`.")
-                    else:
-                        save_call_log(
-                            row_uid=picked_uid,
-                            identifier=str(rec_row["clean_identifier"]),
-                            assigned_caller=str(rec_row["assigned_caller"]),
-                            reassigned_from=str(rec_row.get("reassigned_from") or ""),
-                            call_outcome=new_outcome,
-                            comment=new_comment.strip(),
-                            next_call_date=next_dt_str.strip(),
-                            db_path=DB_PATH,
-                        )
-                        _run_assignment(force_fresh=False)
-                        st.success(f"Saved entry for `{rec_row['clean_identifier']}`.")
-                        st.rerun()
-                st.markdown("</div>", unsafe_allow_html=True)
+            st.markdown("<div class='detail-box'>", unsafe_allow_html=True)
+            st.markdown(
+                f"**Identifier:** `{rec_row['clean_identifier']}` &nbsp;|&nbsp; "
+                f"**Patient:** {rec_row['clean_name']} &nbsp;|&nbsp; "
+                f"**Language:** `{rec_row['resolved_language']}`",
+            )
+            st.markdown(
+                f"{render_action_badge(str(rec_row['clean_action']))} "
+                f"**Reason:** {rec_row['clean_reason']}",
+                unsafe_allow_html=True,
+            )
+            st.markdown("---")
+            all_25_dict = {col: rec_row.get(col, "") for col in EXPECTED_25_COLUMNS}
+            ctx_df = pd.DataFrame(
+                [{"Field": k, "Value": "" if pd.isna(v) else str(v)} for k, v in all_25_dict.items()]
+            )
+            st.dataframe(ctx_df, use_container_width=True, hide_index=True, height=300)
+            st.markdown("</div>", unsafe_allow_html=True)
 
 
 # ==============================================================================
