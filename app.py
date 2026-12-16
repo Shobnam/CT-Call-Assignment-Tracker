@@ -202,6 +202,14 @@ def load_excel_data(
         except Exception:
             return norm_text(val)
 
+    for col in df.columns:
+        if pd.api.types.is_datetime64_any_dtype(df[col]):
+            df[col] = df[col].apply(_fmt_dt)
+        elif df[col].dtype == object:
+            df[col] = df[col].apply(
+                lambda v: _fmt_dt(v) if isinstance(v, (datetime, pd.Timestamp)) else (None if (isinstance(v, float) and pd.isna(v)) else v)
+            )
+
     df["clean_scheduled_dt"] = df["scheduled_datetime"].apply(_fmt_dt)
     df["clean_reporting_dt"] = df["reporting_date"].apply(_fmt_dt)
     df["session_slot"] = df.apply(
@@ -237,10 +245,8 @@ def load_tickets_data(
     file_bytes: bytes, sheet_name: Optional[str] = None
 ) -> pd.DataFrame:
     """
-    Loads the `Tickets` sheet from the uploaded workbook and normalizes ticket columns
-    so both `Manual Calling List` and `Tickets` can be manually called and load-balanced
-    across callers while preserving Requested Sessions Date, Priority, Requested by,
-    Special Instructions, Ticket ID, and Status.
+    Loads the `Tickets` sheet from the uploaded workbook and builds a clean,
+    JSON-safe DataFrame containing normalized ticket fields.
     """
     excel_file = pd.ExcelFile(io.BytesIO(file_bytes), engine="openpyxl")
     sheets = excel_file.sheet_names
@@ -257,12 +263,7 @@ def load_tickets_data(
     if raw_tdf is None or raw_tdf.empty:
         return pd.DataFrame()
 
-    tdf = raw_tdf.copy()
-    tdf["row_order"] = range(1, len(tdf) + 1)
-    tdf["source_tab"] = "Tickets"
-
-    # Match column names flexibly
-    col_map_lower = {str(c).strip().lower(): c for c in tdf.columns}
+    col_map_lower = {str(c).strip().lower(): c for c in raw_tdf.columns}
 
     def _pick_col(candidates: List[str]) -> Optional[str]:
         for cand in candidates:
@@ -294,44 +295,64 @@ def load_tickets_data(
         except Exception:
             return norm_text(val)
 
-    tdf["clean_identifier"] = tdf[c_pid].apply(norm_id) if c_pid else ""
-    tdf["clean_name"] = tdf["clean_identifier"].apply(lambda x: f"Ticket Patient ({x})" if x else "Ticket Patient")
-    tdf["ticket_id_clean"] = tdf[c_tid].apply(norm_text) if c_tid else ""
-    tdf["requested_by_clean"] = tdf[c_req_by].apply(norm_text) if c_req_by else ""
-    tdf["requested_session_date_clean"] = tdf[c_req_dt].apply(_fmt_t_dt) if c_req_dt else ""
-    tdf["onboarding_date_clean"] = tdf[c_onb_dt].apply(_fmt_t_dt) if c_onb_dt else ""
-    tdf["clean_language"] = tdf[c_lang].apply(norm_lang) if c_lang else "UNKNOWN"
-    tdf["special_instructions_clean"] = tdf[c_inst].apply(norm_text) if c_inst else ""
-    tdf["priority_clean"] = tdf[c_prio].apply(norm_text) if c_prio else "Normal"
-    tdf["ticket_status_clean"] = tdf[c_status].apply(norm_text) if c_status else "New"
-    tdf["remarks_clean"] = tdf[c_remarks].apply(norm_text) if c_remarks else ""
+    rows: List[Dict[str, Any]] = []
+    for idx, r in enumerate(raw_tdf.itertuples(index=False), start=1):
+        # Access via positional tuple index safely
+        cols_list = list(raw_tdf.columns)
 
-    # Treat ticket items as manual calling items for callers
-    tdf["clean_action"] = "TICKET CALL (MANUAL)"
-    reason_parts = []
-    for r in tdf.itertuples():
+        def _get_val(col_name: Optional[str]) -> Any:
+            if not col_name or col_name not in cols_list:
+                return None
+            return r[cols_list.index(col_name)]
+
+        pid_clean = norm_id(_get_val(c_pid))
+        tid_clean = norm_text(_get_val(c_tid))
+        req_by_clean = norm_text(_get_val(c_req_by))
+        req_dt_clean = _fmt_t_dt(_get_val(c_req_dt))
+        onb_dt_clean = _fmt_t_dt(_get_val(c_onb_dt))
+        lang_clean = norm_lang(_get_val(c_lang))
+        inst_clean = norm_text(_get_val(c_inst))
+        prio_clean = norm_text(_get_val(c_prio)) or "Normal"
+        status_clean = norm_text(_get_val(c_status)) or "New"
+        remarks_clean = norm_text(_get_val(c_remarks))
+
         parts = []
-        if r.requested_session_date_clean:
-            parts.append(f"Req Date: {r.requested_session_date_clean}")
-        if r.requested_by_clean:
-            parts.append(f"By: {r.requested_by_clean}")
-        if r.priority_clean and r.priority_clean.lower() not in {"norrmal", "normal"}:
-            parts.append(f"Priority: {r.priority_clean}")
-        if r.special_instructions_clean and r.special_instructions_clean.lower() not in {"nil", "nil.", "na", "anytime"}:
-            parts.append(r.special_instructions_clean)
-        reason_parts.append(" | ".join(parts) if parts else "Ticket calling request")
-    tdf["clean_reason"] = reason_parts
-    tdf["clean_reporting_dt"] = ""
-    tdf["session_slot"] = tdf.apply(
-        lambda r: f"Req Session: {r.requested_session_date_clean}" if r.requested_session_date_clean else "Ticket Request",
-        axis=1,
-    )
-    tdf["clean_phone"] = ""
-    tdf["clean_preferred_caller"] = ""
-    tdf["row_uid"] = [
-        f"TKT__{r.clean_identifier or 'NOID'}__R{r.row_order}" for r in tdf.itertuples()
-    ]
-    return tdf
+        if req_dt_clean:
+            parts.append(f"Req Date: {req_dt_clean}")
+        if req_by_clean:
+            parts.append(f"By: {req_by_clean}")
+        if prio_clean and prio_clean.lower() not in {"norrmal", "normal"}:
+            parts.append(f"Priority: {prio_clean}")
+        if inst_clean and inst_clean.lower() not in {"nil", "nil.", "na", "anytime"}:
+            parts.append(inst_clean)
+        reason_str = " | ".join(parts) if parts else "Ticket calling request"
+
+        rows.append(
+            {
+                "row_order": idx,
+                "source_tab": "Tickets",
+                "clean_identifier": pid_clean,
+                "clean_name": f"Ticket Patient ({pid_clean})" if pid_clean else "Ticket Patient",
+                "ticket_id_clean": tid_clean,
+                "requested_by_clean": req_by_clean,
+                "requested_session_date_clean": req_dt_clean,
+                "onboarding_date_clean": onb_dt_clean,
+                "clean_language": lang_clean,
+                "special_instructions_clean": inst_clean,
+                "priority_clean": prio_clean,
+                "ticket_status_clean": status_clean,
+                "remarks_clean": remarks_clean,
+                "clean_action": "TICKET CALL (MANUAL)",
+                "clean_reason": reason_str,
+                "clean_reporting_dt": "",
+                "session_slot": f"Req Session: {req_dt_clean}" if req_dt_clean else "Ticket Request",
+                "clean_phone": "",
+                "clean_preferred_caller": "",
+                "row_uid": f"TKT__{pid_clean or 'NOID'}__R{idx}",
+            }
+        )
+
+    return pd.DataFrame(rows)
 
 
 def resolve_target_language(raw_lang: str, aliases: Dict[str, str]) -> str:
