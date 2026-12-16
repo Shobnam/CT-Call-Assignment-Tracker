@@ -1364,7 +1364,7 @@ with tabs[2]:
     if adf is None or adf.empty:
         st.info("Please upload an Excel workbook in **Tab 1: Upload & Caller Setup** first.")
     else:
-        caller_tabs_list = [str(r.caller) for r in st.session_state["callers_df"].itertuples()]
+        caller_tabs_list = ["All"] + [str(r.caller) for r in st.session_state["callers_df"].itertuples()]
         if "Unassigned" in adf["assigned_caller"].values:
             caller_tabs_list.append("Unassigned")
 
@@ -1375,7 +1375,10 @@ with tabs[2]:
             key="caller_queue_selector",
         )
 
-        q_df = adf[adf["assigned_caller"] == selected_caller].copy()
+        if selected_caller == "All":
+            q_df = adf.copy()
+        else:
+            q_df = adf[adf["assigned_caller"] == selected_caller].copy()
         c_total = len(q_df)
         c_done = int(q_df["call_outcome"].isin(DONE_OUTCOMES).sum())
         c_pending = c_total - c_done
@@ -1415,6 +1418,7 @@ with tabs[2]:
         # Compact table with required columns + Final Action Reason + Call Outcome + Comment
         compact_cols = [
             "row_uid",
+            "assigned_caller",
             "clean_identifier",
             "clean_name",
             "clean_language",
