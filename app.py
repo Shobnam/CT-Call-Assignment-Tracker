@@ -986,16 +986,18 @@ with tabs[1]:
         unique_ids = int(adf["clean_identifier"].nunique())
         manual_cnt = int((adf["clean_action"] == "MANUAL CALL").sum())
         ai_cnt = int(adf["clean_action"].str.contains("AI SELECTED", na=False).sum())
+        other_actions_cnt = int(
+            (~adf["clean_action"].isin(["MANUAL CALL"]) & ~adf["clean_action"].str.contains("AI SELECTED", na=False)).sum()
+        )
         done_cnt = int(adf["call_outcome"].isin(DONE_OUTCOMES).sum())
-        unassigned_cnt = int((adf["assigned_caller"] == "Unassigned").sum())
 
         k1, k2, k3, k4, k5, k6 = st.columns(6)
         k1.markdown(f"<div class=\x27kpi-card\x27><div class=\x27kpi-label\x27>Total Rows</div><div class=\x27kpi-value\x27>{total_rows}</div></div>", unsafe_allow_html=True)
         k2.markdown(f"<div class=\x27kpi-card teal\x27><div class=\x27kpi-label\x27>Unique IDs</div><div class=\x27kpi-value\x27>{unique_ids}</div></div>", unsafe_allow_html=True)
         k3.markdown(f"<div class=\x27kpi-card\x27><div class=\x27kpi-label\x27>Manual Call</div><div class=\x27kpi-value\x27>{manual_cnt}</div></div>", unsafe_allow_html=True)
         k4.markdown(f"<div class=\x27kpi-card teal\x27><div class=\x27kpi-label\x27>AI Selected</div><div class=\x27kpi-value\x27>{ai_cnt}</div></div>", unsafe_allow_html=True)
-        k5.markdown(f"<div class=\x27kpi-card emerald\x27><div class=\x27kpi-label\x27>Logged / Done</div><div class=\x27kpi-value\x27>{done_cnt}</div></div>", unsafe_allow_html=True)
-        k6.markdown(f"<div class=\x27kpi-card rose\x27><div class=\x27kpi-label\x27>Unassigned</div><div class=\x27kpi-value\x27>{unassigned_cnt}</div></div>", unsafe_allow_html=True)
+        k5.markdown(f"<div class=\x27kpi-card amber\x27><div class=\x27kpi-label\x27>Keep / Postpone / Cancel</div><div class=\x27kpi-value\x27>{other_actions_cnt}</div></div>", unsafe_allow_html=True)
+        k6.markdown(f"<div class=\x27kpi-card emerald\x27><div class=\x27kpi-label\x27>Logged / Done</div><div class=\x27kpi-value\x27>{done_cnt}</div></div>", unsafe_allow_html=True)
 
         st.markdown(" ")
         f1, f2, f3, f4 = st.columns(4)
