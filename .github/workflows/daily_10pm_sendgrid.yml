@@ -21,7 +21,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pandas openpyxl
+          pip install pandas openpyxl plotly streamlit
 
       - name: Send daily report at 10 PM IST
         env:
@@ -29,6 +29,6 @@ jobs:
           SENDGRID_FROM_EMAIL: ${{ secrets.SENDGRID_FROM_EMAIL }}
           SENDGRID_TO_EMAILS: ${{ secrets.SENDGRID_TO_EMAILS }}
           SENDGRID_CC_EMAILS: ${{ secrets.SENDGRID_CC_EMAILS }}
-          SENDGRID_SUBJECT: "Daily CT Manual Calls Outcome"
+          SENDGRID_SUBJECT: "[TEST] Daily CT Manual Calls Outcome"
           SENDGRID_FORMAT: "xlsx"
         run: python send_daily_10pm_report.py
