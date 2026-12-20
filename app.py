@@ -4,7 +4,7 @@ import io
 import json
 import sqlite3
 import zipfile
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
@@ -877,82 +877,49 @@ def load_master_data_file(file_bytes: bytes, file_name: str) -> pd.DataFrame:
     return mdf
 
 
-def build_appended_master_df(
-    assigned_df: pd.DataFrame,
-    existing_master_df: Optional[pd.DataFrame] = None,
-) -> pd.DataFrame:
-    today_str = datetime.now().strftime("%Y-%m-%d")
-    today_rows: List[Dict[str, str]] = []
-
+def build_appended_master_df(assigned_df: pd.DataFrame, existing_master_df: Optional[pd.DataFrame] = None) -> pd.DataFrame:
+    """One row per Date + Identifier; last saved call entry wins for today."""
+    today = datetime.now().strftime("%Y-%m-%d")
+    logs = load_call_logs(DB_PATH)
+    rows = []
     for r in assigned_df.itertuples():
-        rep_dt = norm_text(getattr(r, "clean_reporting_dt", "")) or today_str
-        today_rows.append(
-            {
-                "Date": today_str,
-                "Reporting_Date": rep_dt,
-                "Identifier": norm_id(getattr(r, "clean_identifier", "")),
-                "Patient_Name": norm_text(getattr(r, "clean_name", "")),
-                "Language": norm_lang(getattr(r, "resolved_language", getattr(r, "clean_language", ""))),
-                "Assigned_Caller": norm_text(getattr(r, "assigned_caller", "")),
-                "Final_Action": norm_text(getattr(r, "clean_action", "")),
-                "Call_Outcome": norm_text(getattr(r, "call_outcome", "")) or "Pending",
-                "Comment": norm_text(getattr(r, "comment", "")),
-                "Next_Call_Date": norm_text(getattr(r, "next_call_date", "")),
-                "Reassigned_From": norm_text(getattr(r, "reassigned_from", "")),
-            }
-        )
-
-    today_df = pd.DataFrame(today_rows, columns=MASTER_DATA_COLUMNS)
-
-    if existing_master_df is None or existing_master_df.empty:
-        return today_df
-
-    base_m = existing_master_df.copy()
-    for col in MASTER_DATA_COLUMNS:
-        if col not in base_m.columns:
-            base_m[col] = ""
-    base_m = base_m[MASTER_DATA_COLUMNS].copy()
-
-    for col in MASTER_DATA_COLUMNS:
-        base_m[col] = base_m[col].apply(norm_text)
-
-    # Avoid duplicating rows for the exact same Date + Reporting_Date + Identifier + Assigned_Caller
-    existing_keys = set(
-        zip(
-            base_m["Date"],
-            base_m["Reporting_Date"],
-            base_m["Identifier"],
-            base_m["Assigned_Caller"],
-        )
-    )
-
-    new_only_rows = []
-    for tr in today_df.itertuples():
-        key = (tr.Date, tr.Reporting_Date, tr.Identifier, tr.Assigned_Caller)
-        if key not in existing_keys:
-            new_only_rows.append(
-                {
-                    "Date": tr.Date,
-                    "Reporting_Date": tr.Reporting_Date,
-                    "Identifier": tr.Identifier,
-                    "Patient_Name": tr.Patient_Name,
-                    "Language": tr.Language,
-                    "Assigned_Caller": tr.Assigned_Caller,
-                    "Final_Action": tr.Final_Action,
-                    "Call_Outcome": tr.Call_Outcome,
-                    "Comment": tr.Comment,
-                    "Next_Call_Date": tr.Next_Call_Date,
-                    "Reassigned_From": tr.Reassigned_From,
-                }
-            )
-
-    if new_only_rows:
-        combined = pd.concat([base_m, pd.DataFrame(new_only_rows, columns=MASTER_DATA_COLUMNS)], ignore_index=True)
+        uid = str(r.row_uid)
+        rows.append({
+            "Date": today,
+            "Reporting_Date": norm_text(getattr(r, "clean_reporting_dt", "")) or today,
+            "Identifier": norm_id(getattr(r, "clean_identifier", "")),
+            "Patient_Name": norm_text(getattr(r, "clean_name", "")),
+            "Language": norm_lang(getattr(r, "resolved_language", getattr(r, "clean_language", ""))),
+            "Assigned_Caller": norm_text(getattr(r, "assigned_caller", "")),
+            "Final_Action": norm_text(getattr(r, "clean_action", "")),
+            "Call_Outcome": norm_text(getattr(r, "call_outcome", "")) or "Pending",
+            "Comment": norm_text(getattr(r, "comment", "")),
+            "Next_Call_Date": norm_text(getattr(r, "next_call_date", "")),
+            "Reassigned_From": norm_text(getattr(r, "reassigned_from", "")),
+            "_updated": logs.get(uid, {}).get("updated_at", ""),
+            "_order": len(rows),
+        })
+    today_df = pd.DataFrame(rows)
+    if not today_df.empty:
+        today_df = (today_df.sort_values(["_updated", "_order"], kind="stable")
+                    .drop_duplicates(["Date", "Identifier"], keep="last"))
+        today_df = today_df[MASTER_DATA_COLUMNS]
     else:
-        combined = base_m
-
-    return combined
-
+        today_df = pd.DataFrame(columns=MASTER_DATA_COLUMNS)
+    if existing_master_df is None or existing_master_df.empty:
+        return today_df.reset_index(drop=True)
+    old = existing_master_df.copy()
+    for col in MASTER_DATA_COLUMNS:
+        if col not in old.columns:
+            old[col] = ""
+    old = old[MASTER_DATA_COLUMNS].fillna("")
+    for col in MASTER_DATA_COLUMNS:
+        old[col] = old[col].apply(norm_text)
+    old["Identifier"] = old["Identifier"].apply(norm_id)
+    # Today's uploaded snapshot must not override today's newly saved outcomes.
+    combined = pd.concat([old, today_df], ignore_index=True)
+    combined = combined.drop_duplicates(["Date", "Identifier"], keep="last")
+    return combined.reset_index(drop=True)
 
 def get_past_history_for_identifier(
     identifier: str,
@@ -1054,6 +1021,7 @@ def send_sendgrid_report_email(
     callers_df: pd.DataFrame,
     duplicates_df: pd.DataFrame,
     fmt: str = "xlsx",
+    master_df: Optional[pd.DataFrame] = None,
 ) -> Tuple[bool, str]:
     key = (api_key or "").strip()
     if not key:
@@ -1087,12 +1055,11 @@ def send_sendgrid_report_email(
         f"Shobnam Begum"
     )
 
-    att_bytes, att_filename, att_mime = build_daily_report_bytes(
-        assigned_df=assigned_df,
-        callers_df=callers_df,
-        duplicates_df=duplicates_df,
-        fmt=fmt,
-    )
+    # Send the cumulative Master Data workbook, not just today's assignment.
+    master = master_df if master_df is not None else build_appended_master_df(assigned_df)
+    att_bytes = build_master_excel_bytes(master)
+    att_filename = f"CT_Master_Data_{datetime.now().strftime('%Y-%m-%d')}.xlsx"
+    att_mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
     encoded_file = base64.b64encode(att_bytes).decode("ascii")
 
     personalization: Dict[str, Any] = {
@@ -1514,8 +1481,23 @@ with tabs[0]:
                     _run_assignment(force_fresh=True)
                     st.rerun()
 
+        st.subheader("2. Upload Previous Master Data")
+        st.caption("Upload last night's emailed Master Data (.xlsx or .csv). Previous history will show in Caller Queues.")
+        master_upload = st.file_uploader(
+            "Upload Previous Master Data (.xlsx / .csv)",
+            type=["xlsx", "csv"],
+            key="master_data_uploader",
+        )
+        if master_upload is not None:
+            m_bytes = master_upload.getvalue()
+            m_sig = (master_upload.name, len(m_bytes))
+            if st.session_state.get("master_file_sig") != m_sig:
+                st.session_state["master_data_df"] = load_master_data_file(m_bytes, master_upload.name)
+                st.session_state["master_file_sig"] = m_sig
+                st.success(f"Loaded `{master_upload.name}` ({len(st.session_state['master_data_df'])} rows).")
+
         st.markdown("---")
-        st.subheader("2. Language Fallback / Alias & Ask Option")
+        st.subheader("Language Fallback / Alias & Ask Option")
         st.caption("Default rule maps `PUNJABI` & `OTHERS:PUNJABI` → `HINDI`. Add custom mappings below:")
 
         aliases_df = pd.DataFrame(
@@ -2156,19 +2138,6 @@ with tabs[5]:
             "ek single Master Data file mein download ke liye ready ho jayenge."
         )
 
-        master_upload = st.file_uploader(
-            "Upload Previous Master Data (.xlsx / .csv)",
-            type=["xlsx", "csv"],
-            key="master_data_uploader",
-        )
-        if master_upload is not None:
-            m_bytes = master_upload.getvalue()
-            m_sig = (master_upload.name, len(m_bytes))
-            if st.session_state.get("master_file_sig") != m_sig:
-                st.session_state["master_data_df"] = load_master_data_file(m_bytes, master_upload.name)
-                st.session_state["master_file_sig"] = m_sig
-                st.success(f"Loaded `{master_upload.name}` ({len(st.session_state['master_data_df'])} rows).")
-
         appended_master_df = build_appended_master_df(
             assigned_df=adf,
             existing_master_df=st.session_state.get("master_data_df"),
@@ -2187,7 +2156,7 @@ with tabs[5]:
         )
 
         st.markdown("---")
-        st.subheader("SendGrid Daily 10:00 PM Auto-Report")
+        st.subheader("SendGrid Daily 10:00 PM Master Data Report")
         st.caption(
             "Roz raat **10:00 PM** (`22:00`) ko aaj ka data CSV ya Excel mein send karne ke liye SendGrid settings configure karein. "
             "Note: Streamlit app jab open/active ho tab 22:00 ke baad din mein ek baar auto-send trigger hoga; guaranteed exact 10 PM background run ke liye neeche diya gaya GitHub Actions / cron script bhi use kar sakte hain."
@@ -2287,7 +2256,8 @@ with tabs[5]:
                     assigned_df=adf,
                     callers_df=st.session_state["callers_df"],
                     duplicates_df=st.session_state.get("duplicates_df", pd.DataFrame()),
-                    fmt=new_sg["attachment_format"],
+                    fmt="xlsx",
+                    master_df=appended_master_df,
                 )
                 if ok:
                     new_sg["last_sent_date"] = datetime.now().strftime("%Y-%m-%d")
@@ -2303,7 +2273,7 @@ with tabs[5]:
 
         # Auto-send check at/after scheduled time (e.g., 22:00) once per day when app is active
         effective_key = sg_api_key or env_sg_key
-        now_dt = datetime.now()
+        now_dt = datetime.now(timezone(timedelta(hours=5, minutes=30)))
         today_iso = now_dt.strftime("%Y-%m-%d")
         sched_parts = str(sg_cfg.get("schedule_time", "22:00")).split(":")
         try:
@@ -2328,9 +2298,11 @@ with tabs[5]:
                 assigned_df=adf,
                 callers_df=st.session_state["callers_df"],
                 duplicates_df=st.session_state.get("duplicates_df", pd.DataFrame()),
-                fmt=str(sg_cfg.get("attachment_format", "xlsx")),
+                fmt="xlsx",
+                master_df=appended_master_df,
             )
-            sg_cfg["last_sent_date"] = today_iso
+            if auto_ok:
+                sg_cfg["last_sent_date"] = today_iso
             sg_cfg["last_sent_status"] = auto_msg
             st.session_state["sendgrid_cfg"] = sg_cfg
             save_setting("sendgrid_config", sg_cfg, DB_PATH)
