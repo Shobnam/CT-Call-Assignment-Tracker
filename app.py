@@ -160,8 +160,10 @@ def load_excel_data(
     excel_file = pd.ExcelFile(io.BytesIO(file_bytes), engine="openpyxl")
     sheets = excel_file.sheet_names
     target_sheet = sheet_name if sheet_name in sheets else (
-        "Manual Calling List" if "Manual Calling List" in sheets else sheets[0]
+        "Manual Calling List" if "Manual Calling List" in sheets else None
     )
+    if target_sheet is None or target_sheet.strip().casefold() == AI_SHEET_NAME.casefold():
+        raise ValueError("Manual Calling List sheet required for caller assignments")
     raw_df = pd.read_excel(excel_file, sheet_name=target_sheet)
 
     for col in EXPECTED_25_COLUMNS:
@@ -173,6 +175,9 @@ def load_excel_data(
     df["clean_identifier"] = df["identifier"].apply(norm_id)
     df["clean_language"] = df["language_preference"].apply(norm_lang)
     df["clean_action"] = df["final_action"].apply(lambda x: norm_text(x).upper() or "UNSPECIFIED")
+    df["action_filter_group"] = df["clean_action"].apply(
+        lambda x: "AI SELECTED - NOT IN PANEL" if x.startswith("AI SELECTED - NOT IN PANEL") else x
+    )
     df["clean_reason"] = df["final_action_reason"].apply(lambda x: norm_text(x) or "No reason provided")
     df["clean_status"] = df["engagement_status"].apply(lambda x: norm_text(x) or "UNKNOWN")
     df["clean_name"] = df["patient_name"].apply(lambda x: norm_text(x) or "Unknown Patient")
@@ -354,6 +359,48 @@ def load_tickets_data(
 
     return pd.DataFrame(rows)
 
+
+AI_SHEET_NAME = "Daily AI Calling List"
+AI_CATEGORIES = [
+    "1. CT SCHEDULED DAY AFTER TOMORROW",
+    "2. 7+ DAYS - ZERO CT COMPLETED",
+    "3. ZERO CT - ELIGIBLE ENGAGEMENT STATUS",
+    "4. CT BELOW PLAN EXPECTATION",
+]
+
+def load_ai_calling_data(file_bytes: bytes) -> pd.DataFrame:
+    excel = pd.ExcelFile(io.BytesIO(file_bytes), engine="openpyxl")
+    sheet = next((name for name in excel.sheet_names
+                  if name.strip().casefold() == AI_SHEET_NAME.casefold()), None)
+    if sheet is None:
+        return pd.DataFrame()
+    df = pd.read_excel(excel, sheet_name=sheet, dtype={"identifier": str})
+    df.columns = [str(c).strip().lower() for c in df.columns]
+    required = {"identifier", "language_preference", "calling_category"}
+    missing = required.difference(df.columns)
+    if missing:
+        raise ValueError("Daily AI Calling List missing columns: " + ", ".join(sorted(missing)))
+    df["identifier"] = df["identifier"].apply(norm_id)
+    df = df[df["identifier"] != ""].copy()
+    df["language_preference"] = df["language_preference"].apply(norm_lang)
+    df["calling_category"] = df["calling_category"].fillna("").astype(str)
+    df = df.drop_duplicates(subset=["identifier"], keep="first").reset_index(drop=True)
+    return df
+
+def ai_export_data(df: pd.DataFrame, upload_date) -> pd.DataFrame:
+    # Calendar dates, not verified physiotherapist appointment availability.
+    dates = ", ".join((upload_date + timedelta(days=i)).strftime("%d-%b-%Y") for i in (2, 3, 4))
+    return pd.DataFrame({
+        "Patient ID": df["identifier"].astype(str).tolist(),
+        "Language Preference": df["language_preference"].tolist(),
+        "Slot Available": [dates] * len(df),
+    })
+
+def ai_excel_bytes(df: pd.DataFrame) -> bytes:
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+        df.to_excel(writer, sheet_name="AI_Calling_Export", index=False)
+    return buf.getvalue()
 
 def resolve_target_language(raw_lang: str, aliases: Dict[str, str]) -> str:
     cleaned_aliases = {
@@ -673,7 +720,9 @@ def load_shared_workbook(db_path=None):
         return None
     raw = bytes(row["file_bytes"])
     df, duplicates, sheets = load_excel_data(raw, sheet_name=row["sheet_name"])
-    return {"file_name":row["file_name"],"sheet_name":row["sheet_name"],
+    ai_df = load_ai_calling_data(raw)
+    return {"ai_df": ai_df, "ai_upload_date": uploaded.astimezone(IST).date(),
+            "file_name":row["file_name"],"sheet_name":row["sheet_name"],
             "uploaded_at":str(uploaded),"df":df,"duplicates_df":duplicates,
             "tickets_df":load_tickets_data(raw),"sheets":sheets}
 
@@ -913,7 +962,7 @@ def render_action_badge(action_text: str) -> str:
 
 def _init_state() -> None:
     if st.session_state.get("active_day") != str(today_ist()):
-        for key in ("raw_loaded_df", "tickets_loaded_df", "assigned_df", "file_sig", "shared_file_name", "shared_uploaded_at"):
+        for key in ("raw_loaded_df", "tickets_loaded_df", "assigned_df", "file_sig", "shared_file_name", "shared_uploaded_at", "ai_calling_df", "ai_upload_date"):
             st.session_state.pop(key, None)
         st.session_state["active_day"] = str(today_ist())
     if "callers_df" not in st.session_state:
@@ -939,9 +988,15 @@ def _init_state() -> None:
             st.session_state["tickets_loaded_df"] = shared.get("tickets_df", pd.DataFrame())
             st.session_state["duplicates_df"] = shared["duplicates_df"]
             st.session_state["available_sheets"] = shared["sheets"]
+            st.session_state["ai_calling_df"] = shared.get("ai_df", pd.DataFrame())
+            st.session_state["ai_upload_date"] = shared.get("ai_upload_date", today_ist())
             st.session_state["shared_file_name"] = shared["file_name"]
             st.session_state["shared_uploaded_at"] = shared["uploaded_at"]
             _run_assignment(force_fresh=False)
+    if "ai_calling_df" not in st.session_state:
+        st.session_state["ai_calling_df"] = pd.DataFrame()
+    if "ai_upload_date" not in st.session_state:
+        st.session_state["ai_upload_date"] = today_ist()
     if "master_data_df" not in st.session_state:
         st.session_state["master_data_df"] = None
     if "master_file_sig" not in st.session_state:
@@ -1092,6 +1147,7 @@ tabs = st.tabs(
         "4. Half-Day Leave & Reassignment",
         "5. Load & Duplicates",
         "6. Export Report",
+        "7. Today's AI Calling List",
     ]
 )
 
@@ -1109,7 +1165,7 @@ with tabs[0]:
                 f"**Last Upload Time:** `{st.session_state.get('shared_uploaded_at', '')}`"
             )
         uploaded_file = st.file_uploader(
-            "Upload Excel (.xlsx) containing `Manual Calling List`",
+            "Upload Excel (.xlsx) containing Manual Calling List, Tickets and Daily AI Calling List",
             type=["xlsx"],
             key="ct_excel_uploader",
         )
@@ -1118,9 +1174,12 @@ with tabs[0]:
             import hashlib
             sig = (uploaded_file.name, hashlib.sha256(file_bytes).hexdigest())
             if st.session_state["file_sig"] != sig:
-                active_sh = "Manual Calling List" if "Manual Calling List" in load_excel_data(file_bytes)[2] else load_excel_data(file_bytes)[2][0]
+                active_sh = "Manual Calling List"
                 df_loaded, dups_loaded, sheets_list = load_excel_data(file_bytes, sheet_name=active_sh)
                 t_loaded = load_tickets_data(file_bytes)
+                ai_loaded = load_ai_calling_data(file_bytes)
+                st.session_state["ai_calling_df"] = ai_loaded
+                st.session_state["ai_upload_date"] = today_ist()
                 st.session_state["raw_loaded_df"] = df_loaded
                 st.session_state["tickets_loaded_df"] = t_loaded
                 st.session_state["duplicates_df"] = dups_loaded
@@ -1144,7 +1203,7 @@ with tabs[0]:
             if st.session_state["available_sheets"]:
                 chosen_sheet = st.selectbox(
                     "Active Sheet",
-                    options=st.session_state["available_sheets"],
+                    options=["Manual Calling List"],
                     index=(
                         st.session_state["available_sheets"].index("Manual Calling List")
                         if "Manual Calling List" in st.session_state["available_sheets"]
@@ -1154,6 +1213,9 @@ with tabs[0]:
                 if st.button("Reload Selected Sheet & Re-Balance"):
                     df_loaded, dups_loaded, sheets_now = load_excel_data(file_bytes, sheet_name=chosen_sheet)
                     t_loaded = load_tickets_data(file_bytes)
+                    ai_loaded = load_ai_calling_data(file_bytes)
+                    st.session_state["ai_calling_df"] = ai_loaded
+                    st.session_state["ai_upload_date"] = today_ist()
                     st.session_state["raw_loaded_df"] = df_loaded
                     st.session_state["tickets_loaded_df"] = t_loaded
                     st.session_state["duplicates_df"] = dups_loaded
@@ -1346,7 +1408,7 @@ with tabs[1]:
         with f2:
             action_filter = st.multiselect(
                 "Filter by Final Action",
-                options=sorted(adf["clean_action"].unique()),
+                options=sorted(adf["action_filter_group"].unique()),
                 default=[],
             )
         with f3:
@@ -1364,7 +1426,7 @@ with tabs[1]:
         if caller_filter:
             view_df = view_df[view_df["assigned_caller"].isin(caller_filter)]
         if action_filter:
-            view_df = view_df[view_df["clean_action"].isin(action_filter)]
+            view_df = view_df[view_df["action_filter_group"].isin(action_filter)]
         if lang_filter:
             view_df = view_df[view_df["clean_language"].isin(lang_filter)]
         if search_q.strip():
@@ -1435,7 +1497,7 @@ with tabs[2]:
         with qf1:
             q_act_filter = st.multiselect(
                 "Filter Final Action",
-                options=sorted(q_df["clean_action"].unique()),
+                options=sorted(q_df["action_filter_group"].unique()),
                 default=[],
                 key=f"q_act_{selected_caller}",
             )
@@ -1447,7 +1509,7 @@ with tabs[2]:
 
         disp_df = q_df.copy()
         if q_act_filter:
-            disp_df = disp_df[disp_df["clean_action"].isin(q_act_filter)]
+            disp_df = disp_df[disp_df["action_filter_group"].isin(q_act_filter)]
         if q_search.strip():
             qs = q_search.strip().lower()
             disp_df = disp_df[
@@ -1512,11 +1574,11 @@ with tabs[2]:
                     str(rec_row["clean_identifier"]),
                     st.session_state.get("master_data_df"),
                 )
-                st.markdown("**Past Outcome & Comment (From Uploaded Master Data):**")
+                st.markdown("**Past Outcome & Comment (From PostgreSQL Database):**")
                 if not past_hist_df.empty:
                     st.dataframe(past_hist_df, width="stretch", hide_index=True, height=150)
                 else:
-                    st.caption("No past history found in uploaded Master Data (Tab 6) for this ID.")
+                    st.caption("No previous-day calling history found for this patient.")
 
                 st.markdown("---")
                 # Full 25-column context grid
@@ -1814,3 +1876,70 @@ with tabs[5]:
                        file_name="CT_Master_Data.xlsx",
                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                        type="primary")
+
+# ============================================================================
+# TAB 7: READ-ONLY DAILY AI CALLING LIST
+# ============================================================================
+with tabs[6]:
+    st.subheader("Today's AI Calling List")
+    st.caption("View and download only. No caller assignment, call outcome, or comment logging.")
+    ai_df = st.session_state.get("ai_calling_df", pd.DataFrame())
+    if ai_df is None or ai_df.empty:
+        st.info("Upload a workbook containing the 'Daily AI Calling List' worksheet in Tab 1.")
+    else:
+        upload_day = st.session_state.get("ai_upload_date", today_ist())
+        if isinstance(upload_day, str):
+            upload_day = datetime.fromisoformat(upload_day[:10]).date()
+        st.caption(f"Workbook uploaded: {upload_day.strftime('%d-%b-%Y')} | Slot Available is upload date +2, +3, +4 calendar days (not verified live slots).")
+        cols = st.columns(5)
+        cols[0].metric("Unique AI Patients", ai_df["identifier"].nunique())
+        for index, category in enumerate(AI_CATEGORIES):
+            count = int(ai_df["calling_category"].str.contains(category, regex=False, na=False).sum())
+            cols[index + 1].metric(f"Category {index + 1}", count)
+        st.markdown("#### Category-wise patient counts")
+        counts = pd.DataFrame({"Calling Category": AI_CATEGORIES,
+            "Unique Patients": [int(ai_df["calling_category"].str.contains(cat, regex=False, na=False).sum())
+                                for cat in AI_CATEGORIES]})
+        st.dataframe(counts, width="stretch", hide_index=True)
+        fc, fs, fq = st.columns([1.6, 1.2, 1.3])
+        with fc:
+            selected_categories = st.multiselect("Calling Category", AI_CATEGORIES, key="ai_cat_filter")
+        with fs:
+            selected_statuses = st.multiselect("Engagement Status",
+                sorted(ai_df["engagement_status"].dropna().astype(str).unique().tolist())
+                if "engagement_status" in ai_df.columns else [], key="ai_status_filter")
+        with fq:
+            search_ai = st.text_input("Search Patient ID / Name", key="ai_patient_search")
+        filtered = ai_df.copy()
+        if selected_categories:
+            filtered = filtered[filtered["calling_category"].apply(
+                lambda text: any(category in text for category in selected_categories))]
+        if selected_statuses and "engagement_status" in filtered.columns:
+            filtered = filtered[filtered["engagement_status"].astype(str).isin(selected_statuses)]
+        if search_ai.strip():
+            q = search_ai.strip().casefold()
+            id_match = filtered["identifier"].str.casefold().str.contains(q, regex=False, na=False)
+            if "patient_name" in filtered.columns:
+                name_match = filtered["patient_name"].fillna("").astype(str).str.casefold().str.contains(q, regex=False)
+                filtered = filtered[id_match | name_match]
+            else:
+                filtered = filtered[id_match]
+        st.markdown(f"**Filtered patients:** {len(filtered)}")
+        display_columns = [col for col in ["identifier", "patient_name", "language_preference",
+            "engagement_status", "calling_category", "ct_in_plan", "ct_completed",
+            "ct_should_be_done", "next_ct_scheduled_on", "reporting_date"] if col in filtered.columns]
+        st.dataframe(filtered[display_columns], width="stretch", hide_index=True, height=430)
+        st.markdown("#### AI Calling Download")
+        full_export = ai_export_data(ai_df, upload_day)
+        filtered_export = ai_export_data(filtered, upload_day)
+        c1, c2 = st.columns(2)
+        with c1:
+            st.download_button("Download Full AI Calling List (.xlsx)",
+                data=ai_excel_bytes(full_export), file_name=f"AI_Calling_Full_{upload_day}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                key="ai_full_download", type="primary")
+        with c2:
+            st.download_button("Download Filtered AI Calling List (.xlsx)",
+                data=ai_excel_bytes(filtered_export), file_name=f"AI_Calling_Filtered_{upload_day}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                key="ai_filtered_download")
