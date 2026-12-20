@@ -782,8 +782,18 @@ def get_past_history_for_identifier(identifier, master_df=None):
 
 def build_master_excel_bytes(master_df: pd.DataFrame) -> bytes:
     output = io.BytesIO()
+    export_df = master_df.copy()
+    # Excel cannot store timezone-aware datetime values (PostgreSQL TIMESTAMPTZ).
+    for col in export_df.columns:
+        if isinstance(export_df[col].dtype, pd.DatetimeTZDtype):
+            export_df[col] = export_df[col].dt.tz_convert("Asia/Kolkata").dt.tz_localize(None)
+        elif export_df[col].dtype == "object":
+            export_df[col] = export_df[col].map(
+                lambda v: v.astimezone(IST).replace(tzinfo=None)
+                if isinstance(v, datetime) and v.tzinfo is not None else v
+            )
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
-        master_df.to_excel(writer, sheet_name="Master_Data", index=False)
+        export_df.to_excel(writer, sheet_name="Master_Data", index=False)
     output.seek(0)
     return output.getvalue()
 
