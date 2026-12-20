@@ -4,7 +4,7 @@ import io
 import json
 import sqlite3
 import zipfile
-from datetime import datetime, timezone, timedelta
+from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
@@ -577,224 +577,105 @@ def apply_uniform_reassignment(
 
 
 # --- SQLite Persistence ---
-def init_db(db_path: str = "call_tracker.db") -> None:
-    with sqlite3.connect(db_path) as conn:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS call_logs (
-                row_uid TEXT PRIMARY KEY,
-                identifier TEXT,
-                assigned_caller TEXT,
-                reassigned_from TEXT,
-                call_outcome TEXT,
-                comment TEXT,
-                next_call_date TEXT,
-                updated_at TEXT
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS app_settings (
-                key TEXT PRIMARY KEY,
-                value_json TEXT
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS shared_workbook (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                file_name TEXT,
-                sheet_name TEXT,
-                sheets_json TEXT,
-                uploaded_at TEXT,
-                data_json TEXT,
-                duplicates_json TEXT,
-                tickets_json TEXT,
-                file_bytes BLOB
-            )
-            """
-        )
-        for col_def in ["tickets_json TEXT", "file_bytes BLOB"]:
-            try:
-                conn.execute(f"ALTER TABLE shared_workbook ADD COLUMN {col_def}")
-            except Exception:
-                pass
-        conn.commit()
+# --- Persistent PostgreSQL storage (Supabase server-side connection) ---
+from datetime import timezone, timedelta
+import psycopg
+from psycopg.rows import dict_row
 
+IST = timezone(timedelta(hours=5, minutes=30))
+def today_ist():
+    return datetime.now(IST).date()
 
-def save_call_log(
-    row_uid: str,
-    identifier: str,
-    assigned_caller: str,
-    reassigned_from: str,
-    call_outcome: str,
-    comment: str,
-    next_call_date: str = "",
-    db_path: str = "call_tracker.db",
-) -> None:
-    init_db(db_path)
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    with sqlite3.connect(db_path) as conn:
-        conn.execute(
-            """
-            INSERT INTO call_logs (
-                row_uid, identifier, assigned_caller, reassigned_from,
-                call_outcome, comment, next_call_date, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(row_uid) DO UPDATE SET
-                identifier = excluded.identifier,
-                assigned_caller = excluded.assigned_caller,
-                reassigned_from = excluded.reassigned_from,
-                call_outcome = excluded.call_outcome,
-                comment = excluded.comment,
-                next_call_date = excluded.next_call_date,
-                updated_at = excluded.updated_at
-            """,
-            (
-                row_uid,
-                identifier,
-                assigned_caller,
-                reassigned_from,
-                call_outcome,
-                comment,
-                next_call_date,
-                now_str,
-            ),
-        )
-        conn.commit()
+def pg_connect():
+    cfg = st.secrets["postgres"]
+    return psycopg.connect(host=cfg["host"], port=int(cfg.get("port", 5432)),
+                           dbname=cfg["dbname"], user=cfg["user"],
+                           password=cfg["password"], sslmode="require",
+                           connect_timeout=12, row_factory=dict_row)
 
+def init_db(db_path=None):
+    # Tables were created in Supabase SQL Editor. Validate connectivity only.
+    with pg_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1 FROM public.ct_call_logs LIMIT 0")
 
-def load_call_logs(db_path: str = "call_tracker.db") -> Dict[str, Dict[str, str]]:
-    init_db(db_path)
-    with sqlite3.connect(db_path) as conn:
-        cur = conn.execute(
-            """
-            SELECT row_uid, identifier, assigned_caller, reassigned_from,
-                   call_outcome, comment, next_call_date, updated_at
-            FROM call_logs
-            """
-        )
-        rows = cur.fetchall()
-    result: Dict[str, Dict[str, str]] = {}
-    for r in rows:
-        result[r[0]] = {
-            "identifier": r[1] or "",
-            "assigned_caller": r[2] or "",
-            "reassigned_from": r[3] or "",
-            "call_outcome": r[4] or "Pending",
-            "comment": r[5] or "",
-            "next_call_date": r[6] or "",
-            "updated_at": r[7] or "",
-        }
-    return result
+def save_call_log(row_uid, identifier, assigned_caller, reassigned_from,
+                  call_outcome, comment, next_call_date="", db_path=None):
+    identifier = norm_id(identifier)
+    if not identifier:
+        return
+    with pg_connect() as conn:
+        conn.execute("""INSERT INTO public.ct_call_logs
+            (call_date, patient_identifier, assigned_caller, reassigned_from,
+             call_outcome, comment, next_call_date, updated_at)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,NOW())
+            ON CONFLICT (call_date, patient_identifier) DO UPDATE SET
+            assigned_caller=EXCLUDED.assigned_caller,
+            reassigned_from=EXCLUDED.reassigned_from,
+            call_outcome=EXCLUDED.call_outcome, comment=EXCLUDED.comment,
+            next_call_date=EXCLUDED.next_call_date, updated_at=NOW()""",
+            (today_ist(), identifier, assigned_caller, reassigned_from,
+             call_outcome, comment, next_call_date))
 
+def load_call_logs(db_path=None):
+    with pg_connect() as conn:
+        rows = conn.execute("""SELECT patient_identifier, assigned_caller, reassigned_from,
+            call_outcome, comment, next_call_date, updated_at
+            FROM public.ct_call_logs WHERE call_date=%s""", (today_ist(),)).fetchall()
+    return {r["patient_identifier"]: {"identifier": r["patient_identifier"],
+        "assigned_caller": r["assigned_caller"] or "", "reassigned_from": r["reassigned_from"] or "",
+        "call_outcome": r["call_outcome"] or "Pending", "comment": r["comment"] or "",
+        "next_call_date": r["next_call_date"] or "",
+        "updated_at": str(r["updated_at"] or "")} for r in rows}
 
-def save_setting(key: str, payload: Any, db_path: str = "call_tracker.db") -> None:
-    init_db(db_path)
-    with sqlite3.connect(db_path) as conn:
-        conn.execute(
-            """
-            INSERT INTO app_settings (key, value_json) VALUES (?, ?)
-            ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json
-            """,
-            (key, json.dumps(payload)),
-        )
-        conn.commit()
+def save_setting(key, payload, db_path=None):
+    from psycopg.types.json import Jsonb
+    with pg_connect() as conn:
+        conn.execute("""INSERT INTO public.ct_app_settings(key,value_json,updated_at)
+          VALUES (%s,%s,NOW()) ON CONFLICT(key) DO UPDATE
+          SET value_json=EXCLUDED.value_json,updated_at=NOW()""", (key, Jsonb(payload)))
 
+def load_setting(key, default, db_path=None):
+    with pg_connect() as conn:
+        row = conn.execute("SELECT value_json FROM public.ct_app_settings WHERE key=%s", (key,)).fetchone()
+    return row["value_json"] if row and row["value_json"] is not None else default
 
-def load_setting(key: str, default: Any, db_path: str = "call_tracker.db") -> Any:
-    init_db(db_path)
-    with sqlite3.connect(db_path) as conn:
-        cur = conn.execute("SELECT value_json FROM app_settings WHERE key = ?", (key,))
-        row = cur.fetchone()
-    if not row:
-        return default
-    try:
-        return json.loads(row[0])
-    except Exception:
-        return default
+def save_shared_workbook(df, duplicates_df, sheets, file_name, sheet_name,
+                         tickets_df=None, file_bytes=None, db_path=None):
+    if file_bytes is None:
+        raise ValueError("Workbook bytes required for persistent storage")
+    with pg_connect() as conn:
+        conn.execute("""INSERT INTO public.ct_shared_workbook
+          (id,file_name,sheet_name,uploaded_at,file_bytes) VALUES (1,%s,%s,NOW(),%s)
+          ON CONFLICT(id) DO UPDATE SET file_name=EXCLUDED.file_name,
+          sheet_name=EXCLUDED.sheet_name,uploaded_at=NOW(),file_bytes=EXCLUDED.file_bytes""",
+          (file_name, sheet_name, file_bytes))
+        # A new workbook starts today's fresh pending queue. Existing logged IDs remain unchanged.
+        ids = set(df.get("clean_identifier", pd.Series(dtype=str)).dropna().astype(str))
+        if tickets_df is not None and not tickets_df.empty:
+            ids.update(tickets_df.get("clean_identifier", pd.Series(dtype=str)).dropna().astype(str))
+        for identifier in ids:
+            if identifier:
+                conn.execute("""INSERT INTO public.ct_call_logs
+                    (call_date,patient_identifier,call_outcome) VALUES (%s,%s,'Pending')
+                    ON CONFLICT(call_date,patient_identifier) DO NOTHING""",
+                    (today_ist(), norm_id(identifier)))
 
-
-def save_shared_workbook(
-    df: pd.DataFrame,
-    duplicates_df: pd.DataFrame,
-    sheets: List[str],
-    file_name: str,
-    sheet_name: str,
-    tickets_df: Optional[pd.DataFrame] = None,
-    file_bytes: Optional[bytes] = None,
-    db_path: str = "call_tracker.db",
-) -> None:
-    init_db(db_path)
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    data_json = df.to_json(orient="records", date_format="iso")
-    dups_json = duplicates_df.to_json(orient="records", date_format="iso")
-    t_df = tickets_df if tickets_df is not None else pd.DataFrame()
-    tickets_json = t_df.to_json(orient="records", date_format="iso")
-    with sqlite3.connect(db_path) as conn:
-        conn.execute(
-            """
-            INSERT INTO shared_workbook (
-                id, file_name, sheet_name, sheets_json, uploaded_at, data_json, duplicates_json, tickets_json, file_bytes
-            ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(id) DO UPDATE SET
-                file_name = excluded.file_name,
-                sheet_name = excluded.sheet_name,
-                sheets_json = excluded.sheets_json,
-                uploaded_at = excluded.uploaded_at,
-                data_json = excluded.data_json,
-                duplicates_json = excluded.duplicates_json,
-                tickets_json = excluded.tickets_json,
-                file_bytes = COALESCE(excluded.file_bytes, shared_workbook.file_bytes)
-            """,
-            (file_name, sheet_name, json.dumps(sheets), now_str, data_json, dups_json, tickets_json, file_bytes),
-        )
-        conn.commit()
-
-
-def load_shared_workbook(
-    db_path: str = "call_tracker.db",
-) -> Optional[Dict[str, Any]]:
-    init_db(db_path)
-    with sqlite3.connect(db_path) as conn:
-        cur = conn.execute(
-            """
-            SELECT file_name, sheet_name, sheets_json, uploaded_at, data_json, duplicates_json, tickets_json, file_bytes
-            FROM shared_workbook WHERE id = 1
-            """
-        )
-        row = cur.fetchone()
-    if not row or (not row[4] and not row[7]):
+def load_shared_workbook(db_path=None):
+    with pg_connect() as conn:
+        row = conn.execute("""SELECT file_name,sheet_name,uploaded_at,file_bytes
+                             FROM public.ct_shared_workbook WHERE id=1""").fetchone()
+    if not row or not row["file_bytes"]:
         return None
-    try:
-        sheet_nm = row[1] or "Manual Calling List"
-        raw_bytes = row[7] if len(row) > 7 else None
-        if raw_bytes:
-            df_loaded, dups_loaded, sheets_list = load_excel_data(raw_bytes, sheet_name=sheet_nm)
-            tickets_loaded = load_tickets_data(raw_bytes)
-        else:
-            df_loaded = pd.read_json(io.StringIO(row[4]), orient="records")
-            dups_loaded = pd.read_json(io.StringIO(row[5] or "[]"), orient="records")
-            tickets_loaded = (
-                pd.read_json(io.StringIO(row[6] or "[]"), orient="records")
-                if len(row) > 6 and row[6]
-                else pd.DataFrame()
-            )
-            sheets_list = json.loads(row[2] or "[]")
-        return {
-            "file_name": row[0] or "Shared_Workbook.xlsx",
-            "sheet_name": sheet_nm,
-            "sheets": sheets_list,
-            "uploaded_at": row[3] or "",
-            "df": df_loaded,
-            "duplicates_df": dups_loaded,
-            "tickets_df": tickets_loaded,
-        }
-    except Exception:
+    # Prevent yesterday's workbook from being treated as today's new queue.
+    uploaded = row["uploaded_at"]
+    if uploaded and uploaded.astimezone(IST).date() != today_ist():
         return None
-
+    raw = bytes(row["file_bytes"])
+    df, duplicates, sheets = load_excel_data(raw, sheet_name=row["sheet_name"])
+    return {"file_name":row["file_name"],"sheet_name":row["sheet_name"],
+            "uploaded_at":str(uploaded),"df":df,"duplicates_df":duplicates,
+            "tickets_df":load_tickets_data(raw),"sheets":sheets}
 
 # --- Export Helpers ---
 def build_excel_export(
@@ -877,77 +758,27 @@ def load_master_data_file(file_bytes: bytes, file_name: str) -> pd.DataFrame:
     return mdf
 
 
-def build_appended_master_df(assigned_df: pd.DataFrame, existing_master_df: Optional[pd.DataFrame] = None) -> pd.DataFrame:
-    """One row per Date + Identifier; last saved call entry wins for today."""
-    today = datetime.now().strftime("%Y-%m-%d")
-    logs = load_call_logs(DB_PATH)
-    rows = []
-    for r in assigned_df.itertuples():
-        uid = str(r.row_uid)
-        rows.append({
-            "Date": today,
-            "Reporting_Date": norm_text(getattr(r, "clean_reporting_dt", "")) or today,
-            "Identifier": norm_id(getattr(r, "clean_identifier", "")),
-            "Patient_Name": norm_text(getattr(r, "clean_name", "")),
-            "Language": norm_lang(getattr(r, "resolved_language", getattr(r, "clean_language", ""))),
-            "Assigned_Caller": norm_text(getattr(r, "assigned_caller", "")),
-            "Final_Action": norm_text(getattr(r, "clean_action", "")),
-            "Call_Outcome": norm_text(getattr(r, "call_outcome", "")) or "Pending",
-            "Comment": norm_text(getattr(r, "comment", "")),
-            "Next_Call_Date": norm_text(getattr(r, "next_call_date", "")),
-            "Reassigned_From": norm_text(getattr(r, "reassigned_from", "")),
-            "_updated": logs.get(uid, {}).get("updated_at", ""),
-            "_order": len(rows),
-        })
-    today_df = pd.DataFrame(rows)
-    if not today_df.empty:
-        today_df = (today_df.sort_values(["_updated", "_order"], kind="stable")
-                    .drop_duplicates(["Date", "Identifier"], keep="last"))
-        today_df = today_df[MASTER_DATA_COLUMNS]
-    else:
-        today_df = pd.DataFrame(columns=MASTER_DATA_COLUMNS)
-    if existing_master_df is None or existing_master_df.empty:
-        return today_df.reset_index(drop=True)
-    old = existing_master_df.copy()
-    for col in MASTER_DATA_COLUMNS:
-        if col not in old.columns:
-            old[col] = ""
-    old = old[MASTER_DATA_COLUMNS].fillna("")
-    for col in MASTER_DATA_COLUMNS:
-        old[col] = old[col].apply(norm_text)
-    old["Identifier"] = old["Identifier"].apply(norm_id)
-    # Today's uploaded snapshot must not override today's newly saved outcomes.
-    combined = pd.concat([old, today_df], ignore_index=True)
-    combined = combined.drop_duplicates(["Date", "Identifier"], keep="last")
-    return combined.reset_index(drop=True)
+def build_appended_master_df(assigned_df, existing_master_df=None):
+    with pg_connect() as conn:
+        rows = conn.execute("""SELECT call_date AS "Date", patient_identifier AS "Identifier",
+            assigned_caller AS "Assigned_Caller", call_outcome AS "Call_Outcome",
+            comment AS "Comment", next_call_date AS "Next_Call_Date",
+            reassigned_from AS "Reassigned_From", updated_at AS "Updated_At"
+            FROM public.ct_call_logs ORDER BY call_date DESC, patient_identifier""").fetchall()
+    return pd.DataFrame(rows, columns=["Date","Identifier","Assigned_Caller","Call_Outcome",
+             "Comment","Next_Call_Date","Reassigned_From","Updated_At"]).fillna("")
 
-def get_past_history_for_identifier(
-    identifier: str,
-    master_df: Optional[pd.DataFrame],
-) -> pd.DataFrame:
-    target_id = norm_id(identifier)
-    if not target_id or master_df is None or master_df.empty:
-        return pd.DataFrame(
-            columns=["Date", "Reporting_Date", "Assigned_Caller", "Call_Outcome", "Comment", "Next_Call_Date"]
-        )
-
-    m = master_df.copy()
-    for col in MASTER_DATA_COLUMNS:
-        if col not in m.columns:
-            m[col] = ""
-    m["Identifier"] = m["Identifier"].apply(norm_id)
-    matched = m[m["Identifier"] == target_id].copy()
-    if matched.empty:
-        return pd.DataFrame(
-            columns=["Date", "Reporting_Date", "Assigned_Caller", "Call_Outcome", "Comment", "Next_Call_Date"]
-        )
-
-    for c in ["Date", "Reporting_Date", "Assigned_Caller", "Call_Outcome", "Comment", "Next_Call_Date"]:
-        matched[c] = matched[c].apply(norm_text)
-
-    cols = ["Date", "Reporting_Date", "Assigned_Caller", "Call_Outcome", "Comment", "Next_Call_Date"]
-    return matched[cols].reset_index(drop=True)
-
+def get_past_history_for_identifier(identifier, master_df=None):
+    with pg_connect() as conn:
+        rows = conn.execute("""SELECT call_date AS "Date", assigned_caller AS "Assigned_Caller",
+            call_outcome AS "Call_Outcome", comment AS "Comment",
+            next_call_date AS "Next_Call_Date"
+            FROM public.ct_call_logs WHERE patient_identifier=%s AND call_date < %s
+            ORDER BY call_date DESC""", (norm_id(identifier), today_ist())).fetchall()
+    df = pd.DataFrame(rows)
+    if df.empty:
+        return pd.DataFrame(columns=["Date","Assigned_Caller","Call_Outcome","Comment","Next_Call_Date"])
+    return df.fillna("")
 
 def build_master_excel_bytes(master_df: pd.DataFrame) -> bytes:
     output = io.BytesIO()
@@ -957,153 +788,6 @@ def build_master_excel_bytes(master_df: pd.DataFrame) -> bytes:
     return output.getvalue()
 
 
-
-
-import base64
-import urllib.error
-import urllib.request
-
-DEFAULT_SENDGRID_CONFIG: Dict[str, Any] = {
-    "enabled": True,
-    "from_email": "shobnambegum@lupindigitalheal.com",
-    "to_emails": "devendranmudaliar1@lupindigitalhealth.com;Anmolshinde@lupindigitalhealth.com;Snehabhadra@lupindigitalhealth.com",
-    "cc_emails": "jeetentandel@lupindigitalhealth.com;Shobnambegum@lupindigitalhealth.com",
-    "subject": "Daily CT Manual Calls Outcome",
-    "attachment_format": "xlsx",
-    "schedule_time": "22:00",
-    "auto_send_enabled": True,
-    "last_sent_date": "",
-    "last_sent_status": "",
-}
-
-
-def _split_email_list(raw_emails: str) -> List[str]:
-    if not raw_emails:
-        return []
-    parts = raw_emails.replace(",", ";").split(";")
-    cleaned: List[str] = []
-    for p in parts:
-        addr = p.strip()
-        if addr and addr not in cleaned:
-            cleaned.append(addr)
-    return cleaned
-
-
-def build_daily_report_bytes(
-    assigned_df: pd.DataFrame,
-    callers_df: pd.DataFrame,
-    duplicates_df: pd.DataFrame,
-    fmt: str = "xlsx",
-) -> Tuple[bytes, str, str]:
-    today_tag = datetime.now().strftime("%Y-%m-%d")
-    if (fmt or "xlsx").lower() == "csv":
-        csv_text = assigned_df.to_csv(index=False)
-        return (
-            csv_text.encode("utf-8"),
-            f"Daily_CT_Manual_Calls_Outcome_{today_tag}.csv",
-            "text/csv",
-        )
-    xlsx_bytes = build_excel_export(assigned_df, callers_df, duplicates_df)
-    return (
-        xlsx_bytes,
-        f"Daily_CT_Manual_Calls_Outcome_{today_tag}.xlsx",
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    )
-
-
-def send_sendgrid_report_email(
-    api_key: str,
-    from_email: str,
-    to_raw: str,
-    cc_raw: str,
-    subject: str,
-    assigned_df: pd.DataFrame,
-    callers_df: pd.DataFrame,
-    duplicates_df: pd.DataFrame,
-    fmt: str = "xlsx",
-    master_df: Optional[pd.DataFrame] = None,
-) -> Tuple[bool, str]:
-    key = (api_key or "").strip()
-    if not key:
-        return False, "SendGrid API Key missing hai (SENDGRID_API_KEY ya UI input mein daalein)."
-
-    sender = (from_email or "").strip()
-    if not sender:
-        return False, "From email address khali hai."
-
-    to_list = _split_email_list(to_raw)
-    if not to_list:
-        return False, "Kam se kam ek To email address zaroori hai."
-
-    cc_list = _split_email_list(cc_raw)
-
-    total_rows = len(assigned_df)
-    done_rows = int(assigned_df["call_outcome"].isin(DONE_OUTCOMES).sum()) if "call_outcome" in assigned_df.columns else 0
-    pending_rows = total_rows - done_rows
-    tickets_rows = int((assigned_df["source_tab"] == "Tickets").sum()) if "source_tab" in assigned_df.columns else 0
-    now_display = datetime.now().strftime("%d-%b-%Y %I:%M %p")
-
-    plain_body = (
-        f"Hi Team,\n\n"
-        f"Please find attached the Daily CT Manual Calls Outcome report as of {now_display}.\n\n"
-        f"Summary:\n"
-        f"- Total Rows: {total_rows}\n"
-        f"- Logged / Done: {done_rows}\n"
-        f"- Pending: {pending_rows}\n"
-        f"- Tickets Rows: {tickets_rows}\n\n"
-        f"Regards,\n"
-        f"Shobnam Begum"
-    )
-
-    # Send the cumulative Master Data workbook, not just today's assignment.
-    master = master_df if master_df is not None else build_appended_master_df(assigned_df)
-    att_bytes = build_master_excel_bytes(master)
-    att_filename = f"CT_Master_Data_{datetime.now().strftime('%Y-%m-%d')}.xlsx"
-    att_mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-    encoded_file = base64.b64encode(att_bytes).decode("ascii")
-
-    personalization: Dict[str, Any] = {
-        "to": [{"email": addr} for addr in to_list],
-    }
-    if cc_list:
-        personalization["cc"] = [{"email": addr} for addr in cc_list]
-
-    payload = {
-        "personalizations": [personalization],
-        "from": {"email": sender},
-        "subject": (subject or "Daily CT Manual Calls Outcome").strip(),
-        "content": [{"type": "text/plain", "value": plain_body}],
-        "attachments": [
-            {
-                "content": encoded_file,
-                "filename": att_filename,
-                "type": att_mime,
-                "disposition": "attachment",
-            }
-        ],
-    }
-
-    req = urllib.request.Request(
-        url="https://api.sendgrid.com/v3/mail/send",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Authorization": f"Bearer {key}",
-            "Content-Type": "application/json",
-        },
-        method="POST",
-    )
-
-    try:
-        with urllib.request.urlopen(req, timeout=25) as resp:
-            status_code = resp.getcode()
-            if 200 <= status_code < 300:
-                return True, f"Report sent successfully via SendGrid (HTTP {status_code}) -> {', '.join(to_list)}"
-            return False, f"SendGrid returned unexpected status HTTP {status_code}"
-    except urllib.error.HTTPError as e:
-        err_detail = e.read().decode("utf-8", errors="replace")
-        return False, f"SendGrid HTTP {e.code}: {err_detail[:300]}"
-    except Exception as e:
-        return False, f"SendGrid send error: {str(e)}"
 
 
 # ==============================================================================
@@ -1218,6 +902,10 @@ def render_action_badge(action_text: str) -> str:
 
 
 def _init_state() -> None:
+    if st.session_state.get("active_day") != str(today_ist()):
+        for key in ("raw_loaded_df", "tickets_loaded_df", "assigned_df", "file_sig", "shared_file_name", "shared_uploaded_at"):
+            st.session_state.pop(key, None)
+        st.session_state["active_day"] = str(today_ist())
     if "callers_df" not in st.session_state:
         saved_callers = load_setting("callers_master", DEFAULT_CALLERS, DB_PATH)
         st.session_state["callers_df"] = pd.DataFrame(saved_callers)
@@ -1244,13 +932,6 @@ def _init_state() -> None:
             st.session_state["shared_file_name"] = shared["file_name"]
             st.session_state["shared_uploaded_at"] = shared["uploaded_at"]
             _run_assignment(force_fresh=False)
-    if "sendgrid_cfg" not in st.session_state:
-        saved_sg = load_setting("sendgrid_config", DEFAULT_SENDGRID_CONFIG, DB_PATH)
-        merged_sg = dict(DEFAULT_SENDGRID_CONFIG)
-        if isinstance(saved_sg, dict):
-            merged_sg.update(saved_sg)
-        st.session_state["sendgrid_cfg"] = merged_sg
-
     if "master_data_df" not in st.session_state:
         st.session_state["master_data_df"] = None
     if "master_file_sig" not in st.session_state:
@@ -1268,7 +949,7 @@ def _merge_saved_logs(df: pd.DataFrame) -> pd.DataFrame:
 
     for r in out.itertuples():
         uid = r.row_uid
-        rec = logs.get(uid)
+        rec = logs.get(norm_id(r.clean_identifier))
         if rec:
             outcomes.append(rec.get("call_outcome") or "Pending")
             comments.append(rec.get("comment") or "")
@@ -1424,7 +1105,8 @@ with tabs[0]:
         )
         if uploaded_file is not None:
             file_bytes = uploaded_file.getvalue()
-            sig = (uploaded_file.name, len(file_bytes))
+            import hashlib
+            sig = (uploaded_file.name, hashlib.sha256(file_bytes).hexdigest())
             if st.session_state["file_sig"] != sig:
                 active_sh = "Manual Calling List" if "Manual Calling List" in load_excel_data(file_bytes)[2] else load_excel_data(file_bytes)[2][0]
                 df_loaded, dups_loaded, sheets_list = load_excel_data(file_bytes, sheet_name=active_sh)
@@ -1481,23 +1163,8 @@ with tabs[0]:
                     _run_assignment(force_fresh=True)
                     st.rerun()
 
-        st.subheader("2. Upload Previous Master Data")
-        st.caption("Upload last night's emailed Master Data (.xlsx or .csv). Previous history will show in Caller Queues.")
-        master_upload = st.file_uploader(
-            "Upload Previous Master Data (.xlsx / .csv)",
-            type=["xlsx", "csv"],
-            key="master_data_uploader",
-        )
-        if master_upload is not None:
-            m_bytes = master_upload.getvalue()
-            m_sig = (master_upload.name, len(m_bytes))
-            if st.session_state.get("master_file_sig") != m_sig:
-                st.session_state["master_data_df"] = load_master_data_file(m_bytes, master_upload.name)
-                st.session_state["master_file_sig"] = m_sig
-                st.success(f"Loaded `{master_upload.name}` ({len(st.session_state['master_data_df'])} rows).")
-
         st.markdown("---")
-        st.subheader("Language Fallback / Alias & Ask Option")
+        st.subheader("2. Language Fallback / Alias & Ask Option")
         st.caption("Default rule maps `PUNJABI` & `OTHERS:PUNJABI` → `HINDI`. Add custom mappings below:")
 
         aliases_df = pd.DataFrame(
@@ -1506,7 +1173,7 @@ with tabs[0]:
         edited_aliases = st.data_editor(
             aliases_df,
             num_rows="dynamic",
-            use_container_width=True,
+            width="stretch",
             key="alias_editor",
         )
         if st.button("Save Language Mappings"):
@@ -1551,7 +1218,7 @@ with tabs[0]:
         edited_callers = st.data_editor(
             st.session_state["callers_df"],
             num_rows="dynamic",
-            use_container_width=True,
+            width="stretch",
             column_config={
                 "caller": st.column_config.TextColumn("Caller", required=True),
                 "primary": st.column_config.TextColumn("Primary", required=True),
@@ -1716,7 +1383,7 @@ with tabs[1]:
             "comment",
             "reassigned_from",
         ]
-        st.dataframe(view_df[overview_cols], use_container_width=True, hide_index=True, height=460)
+        st.dataframe(view_df[overview_cols], width="stretch", hide_index=True, height=460)
 
 
 # ==============================================================================
@@ -1795,7 +1462,7 @@ with tabs[2]:
         st.markdown("#### Caller Queue (Compact View)")
         st.dataframe(
             disp_df[compact_cols].drop(columns=["row_uid"]),
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
             height=300,
         )
@@ -1837,7 +1504,7 @@ with tabs[2]:
                 )
                 st.markdown("**Past Outcome & Comment (From Uploaded Master Data):**")
                 if not past_hist_df.empty:
-                    st.dataframe(past_hist_df, use_container_width=True, hide_index=True, height=150)
+                    st.dataframe(past_hist_df, width="stretch", hide_index=True, height=150)
                 else:
                     st.caption("No past history found in uploaded Master Data (Tab 6) for this ID.")
 
@@ -1847,7 +1514,7 @@ with tabs[2]:
                 ctx_df = pd.DataFrame(
                     [{"Field": k, "Value": "" if pd.isna(v) else str(v)} for k, v in all_25_dict.items()]
                 )
-                st.dataframe(ctx_df, use_container_width=True, hide_index=True, height=320)
+                st.dataframe(ctx_df, width="stretch", hide_index=True, height=320)
                 st.markdown("</div>", unsafe_allow_html=True)
 
             with right_form:
@@ -1958,7 +1625,7 @@ with tabs[3]:
                         "session_slot",
                     ]
                 ],
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
                 height=240,
             )
@@ -2026,7 +1693,7 @@ with tabs[4]:
         breakdown_df = pd.DataFrame(breakdown_rows)
         st.dataframe(
             breakdown_df,
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
             column_config={
                 "Caller": st.column_config.TextColumn("Caller", width="medium"),
@@ -2066,10 +1733,10 @@ with tabs[4]:
             td1, td2 = st.columns([1.0, 1.6], gap="large")
             with td1:
                 st.markdown(f"**Total Ticket Rows:** **{len(t_only)}** | **Unique Dates:** **{len(t_date_vc)}**")
-                st.dataframe(t_date_vc, use_container_width=True, hide_index=True, height=260)
+                st.dataframe(t_date_vc, width="stretch", hide_index=True, height=260)
             with td2:
                 st.markdown("**Tickets Distribution Across Callers (By Requested Sessions Date):**")
-                st.dataframe(t_caller_date, use_container_width=True, hide_index=True, height=260)
+                st.dataframe(t_caller_date, width="stretch", hide_index=True, height=260)
 
         st.markdown("---")
         c_chart, c_dups = st.columns([1.15, 1.15], gap="large")
@@ -2099,7 +1766,7 @@ with tabs[4]:
                 title="Assigned Rows per Caller (Done vs Pending)",
             )
             fig.update_layout(plot_bgcolor="#FFFFFF", paper_bgcolor="#FFFFFF")
-            st.plotly_chart(fig, use_container_width=True)
+            st.plotly_chart(fig, width="stretch")
 
         with c_dups:
             st.subheader("Duplicate Identifier Audit")
@@ -2118,7 +1785,7 @@ with tabs[4]:
                             "duplicate_count",
                         ]
                     ],
-                    use_container_width=True,
+                    width="stretch",
                     hide_index=True,
                     height=340,
                 )
@@ -2128,186 +1795,12 @@ with tabs[4]:
 # TAB 6: EXPORT REPORT (MASTER DATA + APPEND)
 # ==============================================================================
 with tabs[5]:
-    adf = st.session_state.get("assigned_df")
-    if adf is None or adf.empty:
-        st.info("Please upload an Excel workbook in **Tab 1: Upload & Caller Setup** first.")
-    else:
-        st.subheader("Master Data (Appended)")
-        st.caption(
-            "Purani Master Data sheet upload karein (optional). Aaj ke records uske neeche append hokar "
-            "ek single Master Data file mein download ke liye ready ho jayenge."
-        )
-
-        appended_master_df = build_appended_master_df(
-            assigned_df=adf,
-            existing_master_df=st.session_state.get("master_data_df"),
-        )
-
-        st.markdown(f"**Total Rows in Appended Master Data:** **{len(appended_master_df)}**")
-        st.dataframe(appended_master_df, use_container_width=True, hide_index=True, height=380)
-
-        master_xlsx = build_master_excel_bytes(appended_master_df)
-        st.download_button(
-            label="Download Appended Master Data (.xlsx)",
-            data=master_xlsx,
-            file_name="Master_Data_Appended.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            type="primary",
-        )
-
-        st.markdown("---")
-        st.subheader("SendGrid Daily 10:00 PM Master Data Report")
-        st.caption(
-            "Roz raat **10:00 PM** (`22:00`) ko aaj ka data CSV ya Excel mein send karne ke liye SendGrid settings configure karein. "
-            "Note: Streamlit app jab open/active ho tab 22:00 ke baad din mein ek baar auto-send trigger hoga; guaranteed exact 10 PM background run ke liye neeche diya gaya GitHub Actions / cron script bhi use kar sakte hain."
-        )
-
-        sg_cfg = st.session_state["sendgrid_cfg"]
-        import os
-        env_sg_key = os.getenv("SENDGRID_API_KEY", "")
-
-        sg_api_key = st.text_input(
-            "SendGrid API Key",
-            value=env_sg_key,
-            type="password",
-            placeholder="SG.xxxxxxxxxxxxxxxxxxxxxx (ya environment variable SENDGRID_API_KEY set karein)",
-            key="sg_api_key_input",
-        )
-        sg_from = st.text_input(
-            "From Email (SendGrid Verified Sender)",
-            value=str(sg_cfg.get("from_email", "")),
-            key="sg_from_input",
-        )
-        sg_to = st.text_input(
-            "To Emails (; ya , se separate karein)",
-            value=str(sg_cfg.get("to_emails", "")),
-            key="sg_to_input",
-        )
-        sg_cc = st.text_input(
-            "CC Emails (; ya , se separate karein)",
-            value=str(sg_cfg.get("cc_emails", "")),
-            key="sg_cc_input",
-        )
-        sg_subj = st.text_input(
-            "Subject",
-            value=str(sg_cfg.get("subject", "Daily CT Manual Calls Outcome")),
-            key="sg_subj_input",
-        )
-
-        sc1, sc2, sc3 = st.columns([1.0, 1.0, 1.2])
-        with sc1:
-            sg_fmt = st.selectbox(
-                "Attachment Format",
-                options=["xlsx", "csv"],
-                index=0 if str(sg_cfg.get("attachment_format", "xlsx")).lower() != "csv" else 1,
-                key="sg_fmt_input",
-            )
-        with sc2:
-            sg_sched = st.text_input(
-                "Daily Schedule Time (24h HH:MM)",
-                value=str(sg_cfg.get("schedule_time", "22:00")),
-                key="sg_sched_input",
-            )
-        with sc3:
-            sg_auto = st.checkbox(
-                "Auto-send at/after scheduled time (when app active)",
-                value=bool(sg_cfg.get("auto_send_enabled", True)),
-                key="sg_auto_input",
-            )
-
-        b_sg1, b_sg2 = st.columns(2)
-        with b_sg1:
-            if st.button("Save SendGrid Settings"):
-                new_sg = {
-                    **sg_cfg,
-                    "from_email": sg_from.strip(),
-                    "to_emails": sg_to.strip(),
-                    "cc_emails": sg_cc.strip(),
-                    "subject": sg_subj.strip() or "Daily CT Manual Calls Outcome",
-                    "attachment_format": sg_fmt,
-                    "schedule_time": sg_sched.strip() or "22:00",
-                    "auto_send_enabled": bool(sg_auto),
-                }
-                st.session_state["sendgrid_cfg"] = new_sg
-                save_setting("sendgrid_config", new_sg, DB_PATH)
-                st.success("SendGrid settings saved!")
-                st.rerun()
-
-        with b_sg2:
-            if st.button("Send Today's Report Now via SendGrid", type="primary"):
-                new_sg = {
-                    **sg_cfg,
-                    "from_email": sg_from.strip(),
-                    "to_emails": sg_to.strip(),
-                    "cc_emails": sg_cc.strip(),
-                    "subject": sg_subj.strip() or "Daily CT Manual Calls Outcome",
-                    "attachment_format": sg_fmt,
-                    "schedule_time": sg_sched.strip() or "22:00",
-                    "auto_send_enabled": bool(sg_auto),
-                }
-                st.session_state["sendgrid_cfg"] = new_sg
-                save_setting("sendgrid_config", new_sg, DB_PATH)
-                ok, msg = send_sendgrid_report_email(
-                    api_key=sg_api_key or env_sg_key,
-                    from_email=new_sg["from_email"],
-                    to_raw=new_sg["to_emails"],
-                    cc_raw=new_sg["cc_emails"],
-                    subject=new_sg["subject"],
-                    assigned_df=adf,
-                    callers_df=st.session_state["callers_df"],
-                    duplicates_df=st.session_state.get("duplicates_df", pd.DataFrame()),
-                    fmt="xlsx",
-                    master_df=appended_master_df,
-                )
-                if ok:
-                    new_sg["last_sent_date"] = datetime.now().strftime("%Y-%m-%d")
-                    new_sg["last_sent_status"] = msg
-                    st.session_state["sendgrid_cfg"] = new_sg
-                    save_setting("sendgrid_config", new_sg, DB_PATH)
-                    st.success(msg)
-                else:
-                    new_sg["last_sent_status"] = msg
-                    st.session_state["sendgrid_cfg"] = new_sg
-                    save_setting("sendgrid_config", new_sg, DB_PATH)
-                    st.error(msg)
-
-        # Auto-send check at/after scheduled time (e.g., 22:00) once per day when app is active
-        effective_key = sg_api_key or env_sg_key
-        now_dt = datetime.now(timezone(timedelta(hours=5, minutes=30)))
-        today_iso = now_dt.strftime("%Y-%m-%d")
-        sched_parts = str(sg_cfg.get("schedule_time", "22:00")).split(":")
-        try:
-            sched_h = int(sched_parts[0])
-            sched_m = int(sched_parts[1]) if len(sched_parts) > 1 else 0
-        except Exception:
-            sched_h, sched_m = 22, 0
-
-        past_schedule = (now_dt.hour, now_dt.minute) >= (sched_h, sched_m)
-        if (
-            bool(sg_cfg.get("auto_send_enabled", True))
-            and past_schedule
-            and str(sg_cfg.get("last_sent_date", "")) != today_iso
-            and effective_key.strip()
-        ):
-            auto_ok, auto_msg = send_sendgrid_report_email(
-                api_key=effective_key,
-                from_email=str(sg_cfg.get("from_email", "")),
-                to_raw=str(sg_cfg.get("to_emails", "")),
-                cc_raw=str(sg_cfg.get("cc_emails", "")),
-                subject=str(sg_cfg.get("subject", "Daily CT Manual Calls Outcome")),
-                assigned_df=adf,
-                callers_df=st.session_state["callers_df"],
-                duplicates_df=st.session_state.get("duplicates_df", pd.DataFrame()),
-                fmt="xlsx",
-                master_df=appended_master_df,
-            )
-            if auto_ok:
-                sg_cfg["last_sent_date"] = today_iso
-            sg_cfg["last_sent_status"] = auto_msg
-            st.session_state["sendgrid_cfg"] = sg_cfg
-            save_setting("sendgrid_config", sg_cfg, DB_PATH)
-            if auto_ok:
-                st.info(f"Scheduled report sent: {auto_msg}")
-
-        if sg_cfg.get("last_sent_status"):
-            st.caption(f"Last SendGrid Status (`{sg_cfg.get('last_sent_date', '-')}`): {sg_cfg.get('last_sent_status')}")
+    st.subheader("Master Data: PostgreSQL History")
+    st.caption("All dates, one record per patient per day. Latest saved outcome/comment is retained.")
+    master_df = build_appended_master_df(st.session_state.get("assigned_df"))
+    st.metric("Saved patient-day records", len(master_df))
+    st.dataframe(master_df, width="stretch", hide_index=True, height=430)
+    st.download_button("Download Master Data (.xlsx)", build_master_excel_bytes(master_df),
+                       file_name="CT_Master_Data.xlsx",
+                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                       type="primary")
