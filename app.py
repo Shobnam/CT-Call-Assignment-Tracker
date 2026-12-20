@@ -1367,6 +1367,11 @@ with tabs[0]:
 # ==============================================================================
 with tabs[1]:
     adf = st.session_state.get("assigned_df")
+    if adf is not None and not adf.empty and "action_filter_group" not in adf.columns:
+        adf = adf.copy()
+        adf["action_filter_group"] = adf["clean_action"].fillna("UNSPECIFIED").astype(str).apply(
+            lambda x: "AI SELECTED - NOT IN PANEL" if x.startswith("AI SELECTED - NOT IN PANEL") else x
+        )
     if adf is None or adf.empty:
         st.info("Please upload an Excel workbook in **Tab 1: Upload & Caller Setup** first.")
     else:
