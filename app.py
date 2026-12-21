@@ -708,6 +708,13 @@ def save_shared_workbook(df, duplicates_df, sheets, file_name, sheet_name,
                     ON CONFLICT(call_date,patient_identifier) DO NOTHING""",
                     (today_ist(), norm_id(identifier)))
 
+def load_latest_upload_metadata():
+    """Shared PostgreSQL metadata visible across browsers, even on later days."""
+    with pg_connect() as conn:
+        row = conn.execute("""SELECT file_name, uploaded_at
+                              FROM public.ct_shared_workbook WHERE id=1""").fetchone()
+    return row
+
 def load_shared_workbook(db_path=None):
     with pg_connect() as conn:
         row = conn.execute("""SELECT file_name,sheet_name,uploaded_at,file_bytes
@@ -1123,6 +1130,15 @@ st.markdown(
 # Sidebar quick summary & reset
 with st.sidebar:
     st.markdown("### Ops Control")
+    # Read directly from PostgreSQL, not browser-specific session state.
+    latest_upload = load_latest_upload_metadata()
+    if latest_upload:
+        uploaded_time = latest_upload["uploaded_at"]
+        upload_label = (uploaded_time.astimezone(IST).strftime("%d-%b-%Y %I:%M %p IST")
+                        if uploaded_time else "Unknown")
+        st.success(f"**Last Uploaded File (Shared):** {latest_upload['file_name']}\n\n**Uploaded At:** {upload_label}")
+    else:
+        st.info("No shared workbook uploaded yet.")
     assigned_now = st.session_state.get("assigned_df")
     if assigned_now is not None and not assigned_now.empty:
         current_date_str = datetime.now().strftime("%d-%b-%Y")
@@ -1159,6 +1175,8 @@ with tabs[0]:
 
     with col_up:
         st.subheader("1. Upload Daily Calling Workbook")
+        if latest_upload:
+            st.caption("Shared across all browsers. Last uploaded file is shown above in Ops Control.")
         if st.session_state.get("shared_file_name"):
             st.info(
                 f"**Last Uploaded File:** `{st.session_state['shared_file_name']}`  |  "
