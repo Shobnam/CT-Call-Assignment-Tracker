@@ -1585,6 +1585,16 @@ with tabs[2]:
             "call_outcome",
             "comment",
         ]
+        # Reassignment summary is visible without horizontal scrolling.
+        reassigned_rows = adf[adf["reassigned_from"].fillna("").astype(str).str.strip() != ""].copy()
+        st.markdown("#### Reassignment Summary")
+        st.metric("Reassigned Patients", int(reassigned_rows["clean_identifier"].nunique()))
+        if not reassigned_rows.empty:
+            summary = reassigned_rows[["clean_identifier", "clean_name", "reassigned_from", "assigned_caller"]].copy()
+            summary.columns = ["Patient ID", "Patient Name", "Original Caller / History", "Current Caller"]
+            st.dataframe(summary, width="stretch", hide_index=True, height=190)
+        else:
+            st.caption("No reassigned patients in the current calling queue.")
         st.markdown("#### Caller Queue (Compact View)")
         reassigned_only = st.checkbox("Show Reassigned Patients Only", key="reassigned_only")
         if reassigned_only:
@@ -1627,16 +1637,34 @@ with tabs[2]:
                     f"**Reason:** {rec_row['clean_reason']}",
                     unsafe_allow_html=True,
                 )
+                action_name = str(rec_row.get("clean_action", "")).upper()
+                if "POSTPONE" in action_name or "CANCEL" in action_name:
+                    st.info("Verification Needed")
+                elif "AI SELECTED" in action_name:
+                    st.info("Booking Verification Needed")
+                else:
+                    st.info("Manual Call Required")
+
+                # Special Requests are shown directly below the final action.
+                special = st.session_state.get("special_requests_df", pd.DataFrame())
+                if special is not None and not special.empty:
+                    matches = special[special["identifier"] == norm_id(rec_row["clean_identifier"])]
+                    if not matches.empty:
+                        st.warning("SPECIAL REQUEST / ESCALATION")
+                        for item in matches.itertuples(index=False):
+                            st.markdown(f"**Reason / Request:** {item.reason}")
+                            st.markdown(f"**Resolution:** {item.resolution}")
+
+                reassigned_from = norm_text(rec_row.get("reassigned_from", ""))
+                if reassigned_from:
+                    st.markdown("#### Reassignment Details")
+                    st.info(f"REASSIGNED | From: {reassigned_from} | To: {rec_row['assigned_caller']}")
+                else:
+                    st.caption(f"Assignment: Original | Caller: {rec_row['assigned_caller']}")
                 past_hist_df = get_past_history_for_identifier(
                     str(rec_row["clean_identifier"]),
                     st.session_state.get("master_data_df"),
                 )
-                special = st.session_state.get("special_requests_df", pd.DataFrame())
-                if not special.empty:
-                    matches = special[special["identifier"] == norm_id(rec_row["clean_identifier"])]
-                    if not matches.empty:
-                        st.warning("SPECIAL REQUEST / ESCALATION")
-                        st.dataframe(matches[["reason", "resolution"]], hide_index=True, width="stretch")
                 st.markdown("**Past Outcome & Comment (From PostgreSQL Database):**")
                 if not past_hist_df.empty:
                     st.dataframe(past_hist_df, width="stretch", hide_index=True, height=150)
