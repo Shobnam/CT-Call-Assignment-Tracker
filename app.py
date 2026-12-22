@@ -115,6 +115,7 @@ DONE_OUTCOMES = {
     "No Action Needed",
 }
 
+LANGUAGE_OPTIONS = ["NONE", "HINDI", "ENGLISH", "MARATHI", "TAMIL", "TELUGU", "KANNADA", "MALAYALAM", "BENGALI", "GUJARATI", "PUNJABI", "ODIA", "ASSAMESE", "URDU"]
 AVAILABILITY_STATUSES: List[str] = [
     "Full Day Available",
     "First Half Leave",
@@ -348,6 +349,7 @@ def load_tickets_data(
                 "ticket_status_clean": status_clean,
                 "remarks_clean": remarks_clean,
                 "clean_action": "TICKET CALL (MANUAL)",
+                "action_filter_group": "TICKET CALL",
                 "clean_reason": reason_str,
                 "clean_reporting_dt": "",
                 "session_slot": f"Req Session: {req_dt_clean}" if req_dt_clean else "Ticket Request",
@@ -367,6 +369,19 @@ AI_CATEGORIES = [
     "3. ZERO CT - ELIGIBLE ENGAGEMENT STATUS",
     "4. CT BELOW PLAN EXPECTATION",
 ]
+
+def load_special_requests(file_bytes: bytes) -> pd.DataFrame:
+    book = pd.ExcelFile(io.BytesIO(file_bytes), engine="openpyxl")
+    sheet = next((x for x in book.sheet_names if x.strip().casefold() == "special requests"), None)
+    if sheet is None:
+        return pd.DataFrame(columns=["identifier", "reason", "resolution"])
+    df = pd.read_excel(book, sheet_name=sheet)
+    if len(df.columns) < 3:
+        return pd.DataFrame(columns=["identifier", "reason", "resolution"])
+    out = df.iloc[:, :3].copy()
+    out.columns = ["identifier", "reason", "resolution"]
+    out["identifier"] = out["identifier"].apply(norm_id)
+    return out[out["identifier"] != ""]
 
 def load_ai_calling_data(file_bytes: bytes) -> pd.DataFrame:
     excel = pd.ExcelFile(io.BytesIO(file_bytes), engine="openpyxl")
@@ -649,7 +664,7 @@ def init_db(db_path=None):
 def save_call_log(row_uid, identifier, assigned_caller, reassigned_from,
                   call_outcome, comment, next_call_date="", db_path=None):
     identifier = norm_id(identifier)
-    if not identifier:
+    if not identifier or not norm_text(comment) or call_outcome not in DONE_OUTCOMES:
         return
     with pg_connect() as conn:
         conn.execute("""INSERT INTO public.ct_call_logs
@@ -697,16 +712,7 @@ def save_shared_workbook(df, duplicates_df, sheets, file_name, sheet_name,
           ON CONFLICT(id) DO UPDATE SET file_name=EXCLUDED.file_name,
           sheet_name=EXCLUDED.sheet_name,uploaded_at=NOW(),file_bytes=EXCLUDED.file_bytes""",
           (file_name, sheet_name, file_bytes))
-        # A new workbook starts today's fresh pending queue. Existing logged IDs remain unchanged.
-        ids = set(df.get("clean_identifier", pd.Series(dtype=str)).dropna().astype(str))
-        if tickets_df is not None and not tickets_df.empty:
-            ids.update(tickets_df.get("clean_identifier", pd.Series(dtype=str)).dropna().astype(str))
-        for identifier in ids:
-            if identifier:
-                conn.execute("""INSERT INTO public.ct_call_logs
-                    (call_date,patient_identifier,call_outcome) VALUES (%s,%s,'Pending')
-                    ON CONFLICT(call_date,patient_identifier) DO NOTHING""",
-                    (today_ist(), norm_id(identifier)))
+        # Workbook bytes are stored, but Pending/blank call logs are never inserted.
 
 def load_latest_upload_metadata():
     """Shared PostgreSQL metadata visible across browsers, even on later days."""
@@ -728,7 +734,8 @@ def load_shared_workbook(db_path=None):
     raw = bytes(row["file_bytes"])
     df, duplicates, sheets = load_excel_data(raw, sheet_name=row["sheet_name"])
     ai_df = load_ai_calling_data(raw)
-    return {"ai_df": ai_df, "ai_upload_date": uploaded.astimezone(IST).date(),
+    special_df = load_special_requests(raw)
+    return {"special_df": special_df, "ai_df": ai_df, "ai_upload_date": uploaded.astimezone(IST).date(),
             "file_name":row["file_name"],"sheet_name":row["sheet_name"],
             "uploaded_at":str(uploaded),"df":df,"duplicates_df":duplicates,
             "tickets_df":load_tickets_data(raw),"sheets":sheets}
@@ -995,6 +1002,7 @@ def _init_state() -> None:
             st.session_state["tickets_loaded_df"] = shared.get("tickets_df", pd.DataFrame())
             st.session_state["duplicates_df"] = shared["duplicates_df"]
             st.session_state["available_sheets"] = shared["sheets"]
+            st.session_state["special_requests_df"] = shared.get("special_df", pd.DataFrame())
             st.session_state["ai_calling_df"] = shared.get("ai_df", pd.DataFrame())
             st.session_state["ai_upload_date"] = shared.get("ai_upload_date", today_ist())
             st.session_state["shared_file_name"] = shared["file_name"]
@@ -1053,6 +1061,7 @@ def _run_assignment(force_fresh: bool = False) -> None:
     overrides = st.session_state["manual_overrides"]
 
     merged = _merge_saved_logs(base_df)
+    saved_reassignments = load_setting("reassignments_" + str(today_ist()), {}, DB_PATH)
     existing_map: dict[str, str] = {}
     locked_uids: set[str] = set()
 
@@ -1104,12 +1113,21 @@ def _run_assignment(force_fresh: bool = False) -> None:
         locked_row_uids=locked_uids,
     )
 
+    # Persisted reassignment overrides always win over a fresh balance.
+    for idx in assigned_df.index:
+        uid = str(assigned_df.at[idx, "row_uid"])
+        saved = saved_reassignments.get(uid)
+        if saved:
+            assigned_df.at[idx, "assigned_caller"] = saved["to"]
+            assigned_df.at[idx, "reassigned_from"] = saved["from"]
+            assigned_df.at[idx, "assignment_basis"] = "Saved Half-Day Reassignment"
     # Restore reassigned_from if already present in DB
     for idx in assigned_df.index:
         prev_r = str(assigned_df.at[idx, "saved_reassigned_from"] or "").strip()
-        if prev_r:
+        if prev_r and not str(assigned_df.at[idx, "reassigned_from"] or "").strip():
             assigned_df.at[idx, "reassigned_from"] = prev_r
 
+    assigned_df["assignment_status"] = assigned_df["reassigned_from"].fillna("").astype(str).apply(lambda x: "REASSIGNED" if x.strip() else "ORIGINAL")
     st.session_state["assigned_df"] = assigned_df
     st.session_state["unknown_lang_map"] = unknown_lang_map
 
@@ -1154,6 +1172,12 @@ with st.sidebar:
         f"{render_action_badge('POSTPONE')} {render_action_badge('KEEP')} {render_action_badge('CANCEL')}",
         unsafe_allow_html=True,
     )
+    with st.expander("Final Action Rules & Meanings"):
+        st.markdown("**MANUAL CALL / KEEP / TICKET CALL:** Manual Call Required")
+        st.markdown("**POSTPONE / CANCEL:** Verification Needed")
+        st.markdown("**AI SELECTED:** Booking Verification Needed")
+        st.markdown("**CANCEL Rule 1:** AI Picked = 0 AND Manual Attempts >= 3")
+        st.markdown("**CANCEL Rule 2:** AI Attempts >= 5 AND Manual Attempts >= 1")
 
 tabs = st.tabs(
     [
@@ -1196,6 +1220,7 @@ with tabs[0]:
                 df_loaded, dups_loaded, sheets_list = load_excel_data(file_bytes, sheet_name=active_sh)
                 t_loaded = load_tickets_data(file_bytes)
                 ai_loaded = load_ai_calling_data(file_bytes)
+                st.session_state["special_requests_df"] = load_special_requests(file_bytes)
                 st.session_state["ai_calling_df"] = ai_loaded
                 st.session_state["ai_upload_date"] = today_ist()
                 st.session_state["raw_loaded_df"] = df_loaded
@@ -1232,6 +1257,7 @@ with tabs[0]:
                     df_loaded, dups_loaded, sheets_now = load_excel_data(file_bytes, sheet_name=chosen_sheet)
                     t_loaded = load_tickets_data(file_bytes)
                     ai_loaded = load_ai_calling_data(file_bytes)
+                    st.session_state["special_requests_df"] = load_special_requests(file_bytes)
                     st.session_state["ai_calling_df"] = ai_loaded
                     st.session_state["ai_upload_date"] = today_ist()
                     st.session_state["raw_loaded_df"] = df_loaded
@@ -1311,10 +1337,10 @@ with tabs[0]:
             width="stretch",
             column_config={
                 "caller": st.column_config.TextColumn("Caller", required=True),
-                "primary": st.column_config.TextColumn("Primary", required=True),
-                "secondary_1": st.column_config.TextColumn("Secondary 1"),
-                "tertiary": st.column_config.TextColumn("Tertiary"),
-                "quaternary": st.column_config.TextColumn("Quaternary"),
+                "primary": st.column_config.SelectboxColumn("Primary", options=LANGUAGE_OPTIONS, required=True),
+                "secondary_1": st.column_config.SelectboxColumn("Secondary 1", options=LANGUAGE_OPTIONS),
+                "tertiary": st.column_config.SelectboxColumn("Tertiary", options=LANGUAGE_OPTIONS),
+                "quaternary": st.column_config.SelectboxColumn("Quaternary", options=LANGUAGE_OPTIONS),
                 "availability": st.column_config.SelectboxColumn(
                     "Availability",
                     options=AVAILABILITY_STATUSES,
@@ -1472,6 +1498,8 @@ with tabs[1]:
             "priority_clean",
             "special_instructions_clean",
             "clean_reason",
+            "assignment_status",
+            "reassigned_from",
             "session_slot",
             "clean_phone",
             "call_outcome",
@@ -1555,6 +1583,9 @@ with tabs[2]:
             "comment",
         ]
         st.markdown("#### Caller Queue (Compact View)")
+        reassigned_only = st.checkbox("Show Reassigned Patients Only", key="reassigned_only")
+        if reassigned_only:
+            disp_df = disp_df[disp_df["assignment_status"] == "REASSIGNED"]
         st.dataframe(
             disp_df[compact_cols].drop(columns=["row_uid"]),
             width="stretch",
@@ -1597,6 +1628,12 @@ with tabs[2]:
                     str(rec_row["clean_identifier"]),
                     st.session_state.get("master_data_df"),
                 )
+                special = st.session_state.get("special_requests_df", pd.DataFrame())
+                if not special.empty:
+                    matches = special[special["identifier"] == norm_id(rec_row["clean_identifier"])]
+                    if not matches.empty:
+                        st.warning("SPECIAL REQUEST / ESCALATION")
+                        st.dataframe(matches[["reason", "resolution"]], hide_index=True, width="stretch")
                 st.markdown("**Past Outcome & Comment (From PostgreSQL Database):**")
                 if not past_hist_df.empty:
                     st.dataframe(past_hist_df, width="stretch", hide_index=True, height=150)
@@ -1604,6 +1641,10 @@ with tabs[2]:
                     st.caption("No previous-day calling history found for this patient.")
 
                 st.markdown("---")
+                journey_cols = [x for x in ["ai_total_journey_attempts", "ai_total_journey_picked", "ai_first_attempt_date", "ai_last_attempt_date", "ai_last_attempt_status", "ai_attempt_status", "ai_call_date", "ai_call_summary"] if x in rec_row.index]
+                if journey_cols:
+                    st.markdown("**AI Calling Journey / Latest AI Summary**")
+                    st.dataframe(pd.DataFrame([{"Field": x, "Value": norm_text(rec_row[x])} for x in journey_cols]), hide_index=True, width="stretch")
                 # Full 25-column context grid
                 all_25_dict = {col: rec_row.get(col, "") for col in EXPECTED_25_COLUMNS}
                 ctx_df = pd.DataFrame(
@@ -1623,6 +1664,8 @@ with tabs[2]:
                     index=out_idx,
                     key=f"outcome_{picked_uid}",
                 )
+                called_patient = st.checkbox("Called Patient", key=f"called_patient_{picked_uid}")
+                called_caregiver = st.checkbox("Called Caregiver", key=f"called_caregiver_{picked_uid}")
                 new_comment = st.text_area(
                     "Comment",
                     value=str(rec_row.get("comment") or ""),
@@ -1640,8 +1683,12 @@ with tabs[2]:
                     )
 
                 if st.button("Save Call Entry", type="primary", key=f"save_entry_{picked_uid}"):
-                    if new_outcome == "Callback" and not new_comment.strip():
-                        st.error("Please enter a comment when outcome is `Callback`.")
+                    if new_outcome == "Pending":
+                        st.error("Select a call outcome other than Pending.")
+                    elif not new_comment.strip():
+                        st.error("Comment is mandatory.")
+                    elif not (called_patient or called_caregiver):
+                        st.error("Select Called Patient or Called Caregiver (at least one).")
                     else:
                         save_call_log(
                             row_uid=picked_uid,
@@ -1649,7 +1696,7 @@ with tabs[2]:
                             assigned_caller=str(rec_row["assigned_caller"]),
                             reassigned_from=str(rec_row.get("reassigned_from") or ""),
                             call_outcome=new_outcome,
-                            comment=new_comment.strip(),
+                            comment=("[Called: " + " & ".join(x for x, chosen in [("Patient", called_patient), ("Caregiver", called_caregiver)] if chosen) + "] " + new_comment.strip()),
                             next_call_date=next_dt_str.strip(),
                             db_path=DB_PATH,
                         )
@@ -1726,19 +1773,13 @@ with tabs[3]:
             )
             if st.button("Yes, Uniformly Assign", type="primary"):
                 reassigned_df, moved_cnt = apply_uniform_reassignment(adf, callers_cur)
+                reassigned_df["assignment_status"] = reassigned_df["reassigned_from"].fillna("").astype(str).apply(lambda x: "REASSIGNED" if x.strip() else "ORIGINAL")
                 st.session_state["assigned_df"] = reassigned_df
+                saved_moves = load_setting("reassignments_" + str(today_ist()), {}, DB_PATH)
                 for r in reassigned_df.itertuples():
-                    if str(r.reassigned_from or "").strip():
-                        save_call_log(
-                            row_uid=r.row_uid,
-                            identifier=str(r.clean_identifier),
-                            assigned_caller=str(r.assigned_caller),
-                            reassigned_from=str(r.reassigned_from),
-                            call_outcome=str(r.call_outcome),
-                            comment=str(r.comment),
-                            next_call_date=str(r.next_call_date),
-                            db_path=DB_PATH,
-                        )
+                    if str(r.reassigned_from or "").strip() and str(r.assignment_basis).startswith("Uniform Reassignment"):
+                        saved_moves[str(r.row_uid)] = {"from": str(r.reassigned_from), "to": str(r.assigned_caller)}
+                save_setting("reassignments_" + str(today_ist()), saved_moves, DB_PATH)
                 st.success(f"Uniformly reassigned **{moved_cnt}** pending rows across active callers!")
                 st.rerun()
         else:
