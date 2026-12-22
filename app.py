@@ -1416,6 +1416,9 @@ with tabs[1]:
         adf["action_filter_group"] = adf["clean_action"].fillna("UNSPECIFIED").astype(str).apply(
             lambda x: "AI SELECTED - NOT IN PANEL" if x.startswith("AI SELECTED - NOT IN PANEL") else x
         )
+    if adf is not None and not adf.empty and "assignment_status" not in adf.columns:
+        adf = adf.copy()
+        adf["assignment_status"] = adf.get("reassigned_from", pd.Series("", index=adf.index)).fillna("").astype(str).apply(lambda x: "REASSIGNED" if x.strip() else "ORIGINAL")
     if adf is None or adf.empty:
         st.info("Please upload an Excel workbook in **Tab 1: Upload & Caller Setup** first.")
     else:
@@ -1506,7 +1509,7 @@ with tabs[1]:
             "comment",
             "reassigned_from",
         ]
-        st.dataframe(view_df[overview_cols], width="stretch", hide_index=True, height=460)
+        st.dataframe(view_df.reindex(columns=list(dict.fromkeys(overview_cols)), fill_value=""), width="stretch", hide_index=True, height=460)
 
 
 # ==============================================================================
@@ -1587,7 +1590,7 @@ with tabs[2]:
         if reassigned_only:
             disp_df = disp_df[disp_df["assignment_status"] == "REASSIGNED"]
         st.dataframe(
-            disp_df[compact_cols].drop(columns=["row_uid"]),
+            disp_df.reindex(columns=compact_cols, fill_value="").drop(columns=["row_uid"]),
             width="stretch",
             hide_index=True,
             height=300,
