@@ -620,32 +620,32 @@ def init_db(db_path=None):
             cur.execute("SELECT 1 FROM public.ct_call_logs LIMIT 0")
 
 def save_call_log(row_uid, identifier, assigned_caller, reassigned_from,
-                  call_outcome, comment, next_call_date="", db_path=None):
+                  call_outcome, comment, next_call_date="", called_to="", db_path=None):
     identifier = norm_id(identifier)
-    if not identifier or not norm_text(comment) or call_outcome not in DONE_OUTCOMES:
+    if not identifier or not norm_text(comment) or call_outcome not in DONE_OUTCOMES or called_to not in ("Patient", "Caregiver", "Patient & Caregiver"):
         return
     with pg_connect() as conn:
         conn.execute("""INSERT INTO public.ct_call_logs
             (call_date, patient_identifier, assigned_caller, reassigned_from,
-             call_outcome, comment, next_call_date, updated_at)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,NOW())
+             call_outcome, comment, next_call_date, called_to, updated_at)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,NOW())
             ON CONFLICT (call_date, patient_identifier) DO UPDATE SET
             assigned_caller=EXCLUDED.assigned_caller,
             reassigned_from=EXCLUDED.reassigned_from,
             call_outcome=EXCLUDED.call_outcome, comment=EXCLUDED.comment,
-            next_call_date=EXCLUDED.next_call_date, updated_at=NOW()""",
+            next_call_date=EXCLUDED.next_call_date, called_to=EXCLUDED.called_to, updated_at=NOW()""",
             (today_ist(), identifier, assigned_caller, reassigned_from,
-             call_outcome, comment, next_call_date))
+             call_outcome, comment, next_call_date, called_to))
 
 def load_call_logs(db_path=None):
     with pg_connect() as conn:
         rows = conn.execute("""SELECT patient_identifier, assigned_caller, reassigned_from,
-            call_outcome, comment, next_call_date, updated_at
+            call_outcome, comment, next_call_date, called_to, updated_at
             FROM public.ct_call_logs WHERE call_date=%s""", (today_ist(),)).fetchall()
     return {r["patient_identifier"]: {"identifier": r["patient_identifier"],
         "assigned_caller": r["assigned_caller"] or "", "reassigned_from": r["reassigned_from"] or "",
         "call_outcome": r["call_outcome"] or "Pending", "comment": r["comment"] or "",
-        "next_call_date": r["next_call_date"] or "",
+        "next_call_date": r["next_call_date"] or "", "called_to": r["called_to"] or "",
         "updated_at": str(r["updated_at"] or "")} for r in rows}
 
 def save_setting(key, payload, db_path=None):
@@ -783,22 +783,22 @@ def build_appended_master_df(assigned_df, existing_master_df=None):
     with pg_connect() as conn:
         rows = conn.execute("""SELECT call_date AS "Date", patient_identifier AS "Identifier",
             assigned_caller AS "Assigned_Caller", call_outcome AS "Call_Outcome",
-            comment AS "Comment", next_call_date AS "Next_Call_Date",
+            comment AS "Comment", called_to AS "Called_To", next_call_date AS "Next_Call_Date",
             reassigned_from AS "Reassigned_From", updated_at AS "Updated_At"
             FROM public.ct_call_logs ORDER BY call_date DESC, patient_identifier""").fetchall()
     return pd.DataFrame(rows, columns=["Date","Identifier","Assigned_Caller","Call_Outcome",
-             "Comment","Next_Call_Date","Reassigned_From","Updated_At"]).fillna("")
+             "Comment","Called_To","Next_Call_Date","Reassigned_From","Updated_At"]).fillna("")
 
 def get_past_history_for_identifier(identifier, master_df=None):
     with pg_connect() as conn:
         rows = conn.execute("""SELECT call_date AS "Date", assigned_caller AS "Assigned_Caller",
-            call_outcome AS "Call_Outcome", comment AS "Comment",
+            call_outcome AS "Call_Outcome", comment AS "Comment", called_to AS "Called_To",
             next_call_date AS "Next_Call_Date"
             FROM public.ct_call_logs WHERE patient_identifier=%s AND call_date < %s
             ORDER BY call_date DESC""", (norm_id(identifier), today_ist())).fetchall()
     df = pd.DataFrame(rows)
     if df.empty:
-        return pd.DataFrame(columns=["Date","Assigned_Caller","Call_Outcome","Comment","Next_Call_Date"])
+        return pd.DataFrame(columns=["Date","Assigned_Caller","Call_Outcome","Comment","Called_To","Next_Call_Date"])
     return df.fillna("")
 
 def build_master_excel_bytes(master_df: pd.DataFrame) -> bytes:
@@ -981,6 +981,7 @@ def _merge_saved_logs(df: pd.DataFrame) -> pd.DataFrame:
     out = df.copy()
     outcomes = []
     comments = []
+    called_to_values = []
     next_dates = []
     saved_callers = []
     saved_reassigned = []
@@ -991,18 +992,21 @@ def _merge_saved_logs(df: pd.DataFrame) -> pd.DataFrame:
         if rec:
             outcomes.append(rec.get("call_outcome") or "Pending")
             comments.append(rec.get("comment") or "")
+            called_to_values.append(rec.get("called_to") or "")
             next_dates.append(rec.get("next_call_date") or "")
             saved_callers.append(rec.get("assigned_caller") or "")
             saved_reassigned.append(rec.get("reassigned_from") or "")
         else:
             outcomes.append("Pending")
             comments.append("")
+            called_to_values.append("")
             next_dates.append("")
             saved_callers.append("")
             saved_reassigned.append("")
 
     out["call_outcome"] = outcomes
     out["comment"] = comments
+    out["called_to"] = called_to_values
     out["next_call_date"] = next_dates
     out["saved_caller"] = saved_callers
     out["saved_reassigned_from"] = saved_reassigned
@@ -1464,6 +1468,7 @@ with tabs[1]:
             "session_slot",
             "clean_phone",
             "call_outcome",
+            "called_to",
             "comment",
             "reassigned_from",
         ]
@@ -1541,6 +1546,7 @@ with tabs[2]:
             "session_slot",
             "clean_phone",
             "call_outcome",
+            "called_to",
             "comment",
         ]
         # Reassignment summary is visible without horizontal scrolling.
@@ -1685,7 +1691,8 @@ with tabs[2]:
                             assigned_caller=str(rec_row["assigned_caller"]),
                             reassigned_from=str(rec_row.get("reassigned_from") or ""),
                             call_outcome=new_outcome,
-                            comment=("[Called: " + " & ".join(x for x, chosen in [("Patient", called_patient), ("Caregiver", called_caregiver)] if chosen) + "] " + new_comment.strip()),
+                            comment=new_comment.strip(),
+                            called_to="Patient & Caregiver" if called_patient and called_caregiver else ("Patient" if called_patient else "Caregiver"),
                             next_call_date=next_dt_str.strip(),
                             db_path=DB_PATH,
                         )
