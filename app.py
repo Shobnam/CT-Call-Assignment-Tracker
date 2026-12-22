@@ -38,54 +38,12 @@ EXPECTED_25_COLUMNS: List[str] = [
 ]
 
 DEFAULT_CALLERS: List[Dict[str, Any]] = [
-    {
-        "caller": "Anmol",
-        "primary": "MARATHI",
-        "secondary_1": "NONE",
-        "tertiary": "NONE",
-        "quaternary": "NONE",
-        "availability": "Full Day Available",
-    },
-    {
-        "caller": "Dinesh",
-        "primary": "TELUGU",
-        "secondary_1": "KANNADA",
-        "tertiary": "NONE",
-        "quaternary": "NONE",
-        "availability": "Full Day Available",
-    },
-    {
-        "caller": "Sneha",
-        "primary": "GUJARATI",
-        "secondary_1": "HINDI",
-        "tertiary": "NONE",
-        "quaternary": "NONE",
-        "availability": "Full Day Available",
-    },
-    {
-        "caller": "Pooja",
-        "primary": "HINDI",
-        "secondary_1": "NONE",
-        "tertiary": "NONE",
-        "quaternary": "NONE",
-        "availability": "Full Day Available",
-    },
-    {
-        "caller": "Likhitha",
-        "primary": "HINDI",
-        "secondary_1": "TAMIL",
-        "tertiary": "MALAYALAM",
-        "quaternary": "ENGLISH",
-        "availability": "Full Day Available",
-    },
-    {
-        "caller": "Suchalita",
-        "primary": "HINDI",
-        "secondary_1": "BENGALI",
-        "tertiary": "ENGLISH",
-        "quaternary": "NONE",
-        "availability": "Full Day Available",
-    },
+    {"caller": 'Anmol', "primary": 'MARATHI', "secondary_1": 'HINDI', "tertiary": 'ENGLISH', "quaternary": 'NONE', "availability": "Full Day Available"},
+    {"caller": 'Dinesh', "primary": 'TELUGU', "secondary_1": 'KANNADA', "tertiary": 'HINDI', "quaternary": 'ENGLISH', "availability": "Full Day Available"},
+    {"caller": 'Sneha', "primary": 'GUJARATI', "secondary_1": 'MARATHI', "tertiary": 'HINDI', "quaternary": 'NONE', "availability": "Full Day Available"},
+    {"caller": 'Pooja', "primary": 'HINDI', "secondary_1": 'ENGLISH', "tertiary": 'NONE', "quaternary": 'NONE', "availability": "Full Day Available"},
+    {"caller": 'Likhitha', "primary": 'TAMIL', "secondary_1": 'MALAYALAM', "tertiary": 'HINDI', "quaternary": 'ENGLISH', "availability": "Full Day Available"},
+    {"caller": 'Suchalita', "primary": 'BENGALI', "secondary_1": 'HINDI', "tertiary": 'ENGLISH', "quaternary": 'NONE', "availability": "Full Day Available"},
 ]
 
 DEFAULT_LANGUAGE_ALIASES: Dict[str, str] = {
