@@ -135,7 +135,7 @@ def load_excel_data(
     df["clean_language"] = df["language_preference"].apply(norm_lang)
     df["clean_action"] = df["final_action"].apply(lambda x: norm_text(x).upper() or "UNSPECIFIED")
     df["action_filter_group"] = df["clean_action"].apply(
-        lambda x: "AI SELECTED - NOT IN PANEL" if x.startswith("AI SELECTED - NOT IN PANEL") else x
+        lambda x: "TOTAL MANUAL CALL" if x in {"KEEP", "MANUAL CALL"} else ("AI SELECTED - NOT IN PANEL" if x.startswith("AI SELECTED - NOT IN PANEL") else x)
     )
     df["clean_reason"] = df["final_action_reason"].apply(lambda x: norm_text(x) or "No reason provided")
     df["clean_status"] = df["engagement_status"].apply(lambda x: norm_text(x) or "UNKNOWN")
@@ -1490,7 +1490,7 @@ with tabs[1]:
     if adf is not None and not adf.empty and "action_filter_group" not in adf.columns:
         adf = adf.copy()
         adf["action_filter_group"] = adf["clean_action"].fillna("UNSPECIFIED").astype(str).apply(
-            lambda x: "AI SELECTED - NOT IN PANEL" if x.startswith("AI SELECTED - NOT IN PANEL") else x
+            lambda x: "TOTAL MANUAL CALL" if x in {"KEEP", "MANUAL CALL"} else ("AI SELECTED - NOT IN PANEL" if x.startswith("AI SELECTED - NOT IN PANEL") else x)
         )
     if adf is not None and not adf.empty and "assignment_status" not in adf.columns:
         adf = adf.copy()
@@ -1516,7 +1516,7 @@ with tabs[1]:
         k5, k6, k7, k8 = st.columns(4)
         k1.markdown(f"<div class='kpi-card'><div class='kpi-label'>Total Rows</div><div class='kpi-value'>{total_rows}</div></div>", unsafe_allow_html=True)
         k2.markdown(f"<div class='kpi-card teal'><div class='kpi-label'>Unique IDs</div><div class='kpi-value'>{unique_ids}</div></div>", unsafe_allow_html=True)
-        k3.markdown(f"<div class='kpi-card'><div class='kpi-label'>Manual Call + KEEP</div><div class='kpi-value'>{manual_cnt}</div></div>", unsafe_allow_html=True)
+        k3.markdown(f"<div class='kpi-card'><div class='kpi-label'>Total Manual Call</div><div class='kpi-value'>{manual_cnt}</div></div>", unsafe_allow_html=True)
         k4.markdown(f"<div class='kpi-card teal'><div class='kpi-label'>AI Selected</div><div class='kpi-value'>{ai_cnt}</div></div>", unsafe_allow_html=True)
         k5.markdown(f"<div class='kpi-card amber'><div class='kpi-label'>CANCEL Verification</div><div class='kpi-value'>{cancel_cnt}</div></div>", unsafe_allow_html=True)
         k6.markdown(f"<div class='kpi-card rose'><div class='kpi-label'>Tickets</div><div class='kpi-value'>{tickets_cnt}</div></div>", unsafe_allow_html=True)
@@ -1529,9 +1529,7 @@ with tabs[1]:
             st.success(f"✅ AUTO RECONCILIATION | {manual_cnt} Manual + {ai_cnt} AI + {cancel_cnt} CANCEL + {tickets_cnt} Tickets + {postpone_cnt} POSTPONE = {classified_total:,} / {total_rows:,} TOTAL | MATCH")
         else:
             st.warning(f"⚠️ RECONCILIATION MISMATCH | Classified {classified_total:,} vs Total {total_rows:,} | Difference: {unmatched:+,}. Check uncategorized or overlapping final_action values.")
-        st.caption("Unique IDs count distinct patients and is not added to row totals. Logged/Done is a status subset, not an additional category.")
-        st.markdown("### ⏳ POSTPONE | Meeting Snapshot")
-        st.caption("At-a-glance condition breakdown from final_action_reason in the uploaded Manual Calling List.")
+
         post_rows = adf.loc[postpone_mask].copy()
         if post_rows.empty:
             st.info("No POSTPONE patients in the current upload.")
@@ -1541,7 +1539,6 @@ with tabs[1]:
             breakdown = post_rows.groupby("condition_label", dropna=False).agg(
                 patients=("clean_identifier", "nunique"), rows=("clean_identifier", "size")
             ).sort_values("patients", ascending=False)
-            st.markdown(f"**Total POSTPONE: {len(post_rows)} rows | {post_rows['clean_identifier'].nunique()} unique patients | {len(breakdown)} conditions**")
             condition_items = list(breakdown.iterrows())
             for offset in range(0, len(condition_items), 3):
                 card_cols = st.columns(3)
@@ -1553,13 +1550,10 @@ with tabs[1]:
                             f"<div class='kpi-label' style='font-size:0.86rem;line-height:1.5;overflow-wrap:anywhere'>{safe_reason}</div>"
                             f"<div class='kpi-value'>{int(stats['patients'])} <span style='font-size:0.8rem;color:#64748B'>patients</span></div>"
                             f"</div>", unsafe_allow_html=True)
-            with st.expander("View POSTPONE patient details"):
-                st.dataframe(post_rows.reindex(columns=["clean_identifier", "clean_name", "clean_reason", "clean_scheduled_dt", "assigned_caller", "call_outcome"], fill_value=""), width="stretch", hide_index=True)
-
         st.markdown("#### Calling lists")
         action_view = st.radio(
             "Choose a calling group",
-            ["Manual Calling (All)", "CANCEL Verification"],
+            ["Total Manual Call", "CANCEL Verification"],
             horizontal=True, key="overview_action_view",
         )
         st.markdown(" ")
@@ -1593,8 +1587,8 @@ with tabs[1]:
             search_q = st.text_input("Search ID / Name / Phone", placeholder="e.g. P43893 or Chitira")
 
         view_df = adf.copy()
-        if action_view == "Manual Calling (All)":
-            view_df = view_df[view_df["source_tab"].eq("Manual Calling List") & ~view_df["clean_action"].eq("CANCEL")]
+        if action_view == "Total Manual Call":
+            view_df = view_df[view_df["source_tab"].eq("Manual Calling List") & view_df["clean_action"].isin(["MANUAL CALL", "KEEP"])]
         elif action_view == "CANCEL Verification":
             view_df = view_df[view_df["source_tab"].eq("Manual Calling List") & view_df["clean_action"].eq("CANCEL")]
         elif action_view == "TICKETS":
@@ -1679,7 +1673,7 @@ with tabs[2]:
 
         st.markdown("**Calling group**")
         queue_action_view = st.radio(
-            "Show", ["Priority Queue", "Manual Call + KEEP", "POSTPONE", "AI Selected", "Tickets"],
+            "Show", ["Priority Queue", "Total Manual Call", "POSTPONE", "AI Selected", "Tickets"],
             horizontal=True, key="queue_action_view"
         )
         if queue_action_view == "Tickets":
@@ -1688,7 +1682,7 @@ with tabs[2]:
             q_df = q_df[q_df["clean_action"].str.contains("AI SELECTED", na=False)].copy()
         elif queue_action_view == "POSTPONE":
             q_df = q_df[q_df["clean_action"].str.contains("POSTPONE", na=False)].copy()
-        elif queue_action_view == "Manual Call + KEEP":
+        elif queue_action_view == "Total Manual Call":
             q_df = q_df[q_df["source_tab"].eq("Manual Calling List") &
                         q_df["clean_action"].str.contains("MANUAL CALL|KEEP", regex=True, na=False) &
                         ~q_df["clean_action"].str.contains("AI SELECTED", na=False)].copy()
