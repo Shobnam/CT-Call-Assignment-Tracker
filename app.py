@@ -1392,7 +1392,7 @@ with tabs[1]:
         manual_mask = adf["source_tab"].eq("Manual Calling List")
         manual_cnt = int((manual_mask & ~adf["clean_action"].eq("CANCEL")).sum())
         ai_cnt = int((manual_mask & adf["clean_action"].str.contains("AI SELECTED", na=False)).sum())
-        other_actions_cnt = int((manual_mask & adf["clean_action"].isin(["KEEP", "POSTPONE", "CANCEL"])).sum())
+        cancel_cnt = int((manual_mask & adf["clean_action"].eq("CANCEL")).sum())
         done_cnt = int(adf["call_outcome"].isin(DONE_OUTCOMES).sum())
 
         tickets_cnt = int((adf["source_tab"] == "Tickets").sum()) if "source_tab" in adf.columns else 0
@@ -1402,15 +1402,15 @@ with tabs[1]:
         k2.markdown(f"<div class='kpi-card teal'><div class='kpi-label'>Unique IDs</div><div class='kpi-value'>{unique_ids}</div></div>", unsafe_allow_html=True)
         k3.markdown(f"<div class='kpi-card'><div class='kpi-label'>Manual Calling Total</div><div class='kpi-value'>{manual_cnt}</div></div>", unsafe_allow_html=True)
         k4.markdown(f"<div class='kpi-card teal'><div class='kpi-label'>AI Selected</div><div class='kpi-value'>{ai_cnt}</div></div>", unsafe_allow_html=True)
-        k5.markdown(f"<div class='kpi-card amber'><div class='kpi-label'>Keep / Postpone / Cancel</div><div class='kpi-value'>{other_actions_cnt}</div></div>", unsafe_allow_html=True)
+        k5.markdown(f"<div class='kpi-card amber'><div class='kpi-label'>CANCEL Verification</div><div class='kpi-value'>{cancel_cnt}</div></div>", unsafe_allow_html=True)
         k6.markdown(f"<div class='kpi-card rose'><div class='kpi-label'>Tickets</div><div class='kpi-value'>{tickets_cnt}</div></div>", unsafe_allow_html=True)
         k7.markdown(f"<div class='kpi-card emerald'><div class='kpi-label'>Logged / Done</div><div class='kpi-value'>{done_cnt}</div></div>", unsafe_allow_html=True)
 
         st.caption("Manual Calling Total excludes CANCEL. CANCEL patients have their own verification tab. Tickets remain separate.")
-        st.markdown("#### View patients by action")
+        st.markdown("#### Calling lists")
         action_view = st.radio(
             "Choose a calling group",
-            ["All", "Manual Calling (All)", "MANUAL CALL", "KEEP", "POSTPONE", "CANCEL", "AI SELECTED", "TICKETS"],
+            ["Manual Calling (All)", "CANCEL Verification"],
             horizontal=True, key="overview_action_view",
         )
         st.markdown(" ")
@@ -1446,6 +1446,8 @@ with tabs[1]:
         view_df = adf.copy()
         if action_view == "Manual Calling (All)":
             view_df = view_df[view_df["source_tab"].eq("Manual Calling List") & ~view_df["clean_action"].eq("CANCEL")]
+        elif action_view == "CANCEL Verification":
+            view_df = view_df[view_df["source_tab"].eq("Manual Calling List") & view_df["clean_action"].eq("CANCEL")]
         elif action_view == "TICKETS":
             view_df = view_df[view_df["source_tab"].eq("Tickets")]
         elif action_view == "AI SELECTED":
