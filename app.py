@@ -1150,6 +1150,7 @@ tabs = st.tabs(
         "5. Load & Duplicates",
         "6. Export Report",
         "7. Today's AI Calling List",
+        "8. CANCEL Verification",
     ]
 )
 
@@ -1386,11 +1387,12 @@ with tabs[1]:
     else:
         total_rows = len(adf)
         unique_ids = int(adf["clean_identifier"].nunique())
-        manual_cnt = int((adf["clean_action"] == "MANUAL CALL").sum())
-        ai_cnt = int(adf["clean_action"].str.contains("AI SELECTED", na=False).sum())
-        other_actions_cnt = int(
-            (~adf["clean_action"].isin(["MANUAL CALL"]) & ~adf["clean_action"].str.contains("AI SELECTED", na=False)).sum()
-        )
+        # Manual calling is the entire Manual Calling List, including KEEP,
+        # POSTPONE and CANCEL. Tickets and AI-selected remain separately identifiable.
+        manual_mask = adf["source_tab"].eq("Manual Calling List")
+        manual_cnt = int((manual_mask & ~adf["clean_action"].eq("CANCEL")).sum())
+        ai_cnt = int((manual_mask & adf["clean_action"].str.contains("AI SELECTED", na=False)).sum())
+        other_actions_cnt = int((manual_mask & adf["clean_action"].isin(["KEEP", "POSTPONE", "CANCEL"])).sum())
         done_cnt = int(adf["call_outcome"].isin(DONE_OUTCOMES).sum())
 
         tickets_cnt = int((adf["source_tab"] == "Tickets").sum()) if "source_tab" in adf.columns else 0
@@ -1398,12 +1400,19 @@ with tabs[1]:
         k1, k2, k3, k4, k5, k6, k7 = st.columns(7)
         k1.markdown(f"<div class='kpi-card'><div class='kpi-label'>Total Rows</div><div class='kpi-value'>{total_rows}</div></div>", unsafe_allow_html=True)
         k2.markdown(f"<div class='kpi-card teal'><div class='kpi-label'>Unique IDs</div><div class='kpi-value'>{unique_ids}</div></div>", unsafe_allow_html=True)
-        k3.markdown(f"<div class='kpi-card'><div class='kpi-label'>Manual Call</div><div class='kpi-value'>{manual_cnt}</div></div>", unsafe_allow_html=True)
+        k3.markdown(f"<div class='kpi-card'><div class='kpi-label'>Manual Calling Total</div><div class='kpi-value'>{manual_cnt}</div></div>", unsafe_allow_html=True)
         k4.markdown(f"<div class='kpi-card teal'><div class='kpi-label'>AI Selected</div><div class='kpi-value'>{ai_cnt}</div></div>", unsafe_allow_html=True)
         k5.markdown(f"<div class='kpi-card amber'><div class='kpi-label'>Keep / Postpone / Cancel</div><div class='kpi-value'>{other_actions_cnt}</div></div>", unsafe_allow_html=True)
         k6.markdown(f"<div class='kpi-card rose'><div class='kpi-label'>Tickets</div><div class='kpi-value'>{tickets_cnt}</div></div>", unsafe_allow_html=True)
         k7.markdown(f"<div class='kpi-card emerald'><div class='kpi-label'>Logged / Done</div><div class='kpi-value'>{done_cnt}</div></div>", unsafe_allow_html=True)
 
+        st.caption("Manual Calling Total excludes CANCEL. CANCEL patients have their own verification tab. Tickets remain separate.")
+        st.markdown("#### View patients by action")
+        action_view = st.radio(
+            "Choose a calling group",
+            ["All", "Manual Calling (All)", "MANUAL CALL", "KEEP", "POSTPONE", "CANCEL", "AI SELECTED", "TICKETS"],
+            horizontal=True, key="overview_action_view",
+        )
         st.markdown(" ")
         f0, f1, f2, f3, f4 = st.columns([1.0, 1.1, 1.1, 1.1, 1.3])
         with f0:
@@ -1435,6 +1444,14 @@ with tabs[1]:
             search_q = st.text_input("Search ID / Name / Phone", placeholder="e.g. P43893 or Chitira")
 
         view_df = adf.copy()
+        if action_view == "Manual Calling (All)":
+            view_df = view_df[view_df["source_tab"].eq("Manual Calling List") & ~view_df["clean_action"].eq("CANCEL")]
+        elif action_view == "TICKETS":
+            view_df = view_df[view_df["source_tab"].eq("Tickets")]
+        elif action_view == "AI SELECTED":
+            view_df = view_df[view_df["clean_action"].str.contains("AI SELECTED", na=False)]
+        elif action_view != "All":
+            view_df = view_df[view_df["clean_action"].eq(action_view)]
         if tab_filter and "source_tab" in view_df.columns:
             view_df = view_df[view_df["source_tab"].isin(tab_filter)]
         if caller_filter:
@@ -1472,6 +1489,7 @@ with tabs[1]:
             "comment",
             "reassigned_from",
         ]
+        st.caption(f"Showing {len(view_df)} rows for: {action_view}")
         st.dataframe(view_df.reindex(columns=list(dict.fromkeys(overview_cols)), fill_value=""), width="stretch", hide_index=True, height=460)
 
 
@@ -1495,9 +1513,9 @@ with tabs[2]:
         )
 
         if selected_caller == "All":
-            q_df = adf.copy()
+            q_df = adf[~adf["clean_action"].eq("CANCEL")].copy()
         else:
-            q_df = adf[adf["assigned_caller"] == selected_caller].copy()
+            q_df = adf[(adf["assigned_caller"] == selected_caller) & ~adf["clean_action"].eq("CANCEL")].copy()
         c_total = len(q_df)
         c_done = int(q_df["call_outcome"].isin(DONE_OUTCOMES).sum())
         c_pending = c_total - c_done
@@ -1509,6 +1527,14 @@ with tabs[2]:
         if c_total > 0:
             st.progress(min(max(c_done / c_total, 0.0), 1.0), text=f"Completion: {c_done}/{c_total}")
 
+        st.markdown("**Calling group**")
+        queue_action_view = st.radio("Show", ["All", "MANUAL CALL", "KEEP", "POSTPONE", "AI SELECTED", "TICKETS"], horizontal=True, key="queue_action_view")
+        if queue_action_view == "TICKETS":
+            q_df = q_df[q_df["source_tab"].eq("Tickets")].copy()
+        elif queue_action_view == "AI SELECTED":
+            q_df = q_df[q_df["clean_action"].str.contains("AI SELECTED", na=False)].copy()
+        elif queue_action_view != "All":
+            q_df = q_df[q_df["clean_action"].eq(queue_action_view)].copy()
         # Quick filter inside caller queue
         qf1, qf2 = st.columns([1.2, 2.0])
         with qf1:
@@ -2003,3 +2029,81 @@ with tabs[6]:
                 data=ai_excel_bytes(filtered_export), file_name=f"AI_Calling_Filtered_{upload_day}.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 key="ai_filtered_download")
+
+
+# ==============================================================================
+# TAB 8: CANCEL VERIFICATION (separate from manual calling queue)
+# ==============================================================================
+with tabs[7]:
+    st.subheader("CANCEL Verification")
+    st.caption("CANCEL means verification needed, not automatically confirmed. Existing SQL final_action remains unchanged.")
+    cancel_all = st.session_state.get("assigned_df")
+    if cancel_all is None or cancel_all.empty:
+        st.info("Upload today's workbook in Tab 1 first.")
+    else:
+        cancel_df = cancel_all[cancel_all["clean_action"].fillna("").astype(str).str.upper().eq("CANCEL")].copy()
+        st.metric("CANCEL Patients", len(cancel_df))
+        if cancel_df.empty:
+            st.info("No CANCEL patients in the current workbook.")
+        else:
+            cc, cs = st.columns([1, 2])
+            with cc:
+                caller_choices = sorted(cancel_df["assigned_caller"].dropna().astype(str).unique().tolist())
+                cancel_caller = st.selectbox("Assigned Caller", ["All"] + caller_choices, key="cancel_caller_filter")
+            with cs:
+                cancel_search = st.text_input("Search Patient ID / Name", key="cancel_search")
+            shown = cancel_df.copy()
+            if cancel_caller != "All":
+                shown = shown[shown["assigned_caller"].eq(cancel_caller)]
+            if cancel_search.strip():
+                term = cancel_search.strip().casefold()
+                shown = shown[
+                    shown["clean_identifier"].astype(str).str.casefold().str.contains(term, regex=False, na=False)
+                    | shown["clean_name"].astype(str).str.casefold().str.contains(term, regex=False, na=False)
+                ]
+            display_cols = ["clean_identifier", "clean_name", "clean_language", "assigned_caller",
+                            "clean_reason", "ai_attempts_for_ct_session", "ai_picked_for_ct_session",
+                            "manual_attempts_per_ct", "cancellation_criteria_status", "call_outcome", "called_to", "comment"]
+            st.dataframe(shown.reindex(columns=display_cols, fill_value=""), width="stretch", hide_index=True)
+            if not shown.empty:
+                choices = {f"{r.clean_identifier} | {r.clean_name} | {r.assigned_caller}": r.row_uid for r in shown.itertuples()}
+                selected = st.selectbox("Select CANCEL Patient for Verification", list(choices), key="cancel_patient_select")
+                selected_uid = choices[selected]
+                row = shown[shown["row_uid"] == selected_uid].iloc[0]
+                st.warning(f"Verification Needed | {row['clean_identifier']} | {row['clean_reason']}")
+                st.markdown(f"**Assigned Caller:** {row['assigned_caller']}")
+                st.markdown(f"**AI Attempts:** {row.get('ai_attempts_for_ct_session', '')} | **AI Picked:** {row.get('ai_picked_for_ct_session', '')} | **Manual Attempts:** {row.get('manual_attempts_per_ct', '')}")
+                special = st.session_state.get("special_requests_df", pd.DataFrame())
+                if special is not None and not special.empty:
+                    matched = special[special["identifier"].eq(norm_id(row["clean_identifier"]))]
+                    if not matched.empty:
+                        st.warning("SPECIAL REQUEST / ESCALATION")
+                        st.dataframe(matched[["reason", "resolution"]], hide_index=True, width="stretch")
+                with st.form(key=f"cancel_verification_{selected_uid}"):
+                    existing = str(row.get("call_outcome") or "Pending")
+                    outcome = st.selectbox("Call Outcome", CALL_OUTCOMES,
+                                           index=CALL_OUTCOMES.index(existing) if existing in CALL_OUTCOMES else 0)
+                    cp = st.checkbox("Called Patient")
+                    cg = st.checkbox("Called Caregiver")
+                    comment = st.text_area("Comment (required)", value=str(row.get("comment") or ""))
+                    next_date = st.text_input("Next Call Date / Time", value=str(row.get("next_call_date") or "")) if outcome == "Callback" else ""
+                    submitted = st.form_submit_button("Save Verification Outcome", type="primary")
+                if submitted:
+                    if outcome not in DONE_OUTCOMES:
+                        st.error("Select an outcome other than Pending.")
+                    elif not comment.strip():
+                        st.error("Comment is mandatory.")
+                    elif not (cp or cg):
+                        st.error("Select Called Patient or Called Caregiver (at least one).")
+                    else:
+                        save_call_log(
+                            row_uid=selected_uid, identifier=str(row["clean_identifier"]),
+                            assigned_caller=str(row["assigned_caller"]),
+                            reassigned_from=str(row.get("reassigned_from") or ""),
+                            call_outcome=outcome, comment=comment.strip(), next_call_date=next_date.strip(),
+                            called_to="Patient & Caregiver" if cp and cg else ("Patient" if cp else "Caregiver"),
+                            db_path=DB_PATH,
+                        )
+                        _run_assignment(force_fresh=False)
+                        st.success("CANCEL verification outcome saved.")
+                        st.rerun()
