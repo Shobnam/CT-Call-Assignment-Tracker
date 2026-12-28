@@ -135,7 +135,7 @@ def load_excel_data(
     df["clean_language"] = df["language_preference"].apply(norm_lang)
     df["clean_action"] = df["final_action"].apply(lambda x: norm_text(x).upper() or "UNSPECIFIED")
     df["action_filter_group"] = df["clean_action"].apply(
-        lambda x: "TOTAL MANUAL CALL" if x in {"KEEP", "MANUAL CALL"} else ("AI SELECTED - NOT IN PANEL" if x.startswith("AI SELECTED - NOT IN PANEL") else x)
+        lambda x: "MANUAL CALL" if x in {"KEEP", "MANUAL CALL"} else ("AI SELECTED - NOT IN PANEL" if x.startswith("AI SELECTED - NOT IN PANEL") else x)
     )
     df["clean_reason"] = df["final_action_reason"].apply(lambda x: norm_text(x) or "No reason provided")
     df["clean_status"] = df["engagement_status"].apply(lambda x: norm_text(x) or "UNKNOWN")
@@ -1186,6 +1186,12 @@ def _run_assignment(force_fresh: bool = False) -> None:
         locked_row_uids=locked_uids,
     )
 
+    # Recompute UI grouping for carried-forward records with older stored values.
+    assigned_df["action_filter_group"] = assigned_df["clean_action"].fillna("UNSPECIFIED").astype(str).apply(
+        lambda x: "MANUAL CALL" if x in {"KEEP", "MANUAL CALL"} else
+        ("AI SELECTED - NOT IN PANEL" if x.startswith("AI SELECTED - NOT IN PANEL") else x)
+    )
+
     # Persisted reassignment overrides always win over a fresh balance.
     for idx in assigned_df.index:
         uid = str(assigned_df.at[idx, "row_uid"])
@@ -1487,10 +1493,10 @@ with tabs[0]:
 # ==============================================================================
 with tabs[1]:
     adf = st.session_state.get("assigned_df")
-    if adf is not None and not adf.empty and "action_filter_group" not in adf.columns:
+    if adf is not None and not adf.empty:
         adf = adf.copy()
         adf["action_filter_group"] = adf["clean_action"].fillna("UNSPECIFIED").astype(str).apply(
-            lambda x: "TOTAL MANUAL CALL" if x in {"KEEP", "MANUAL CALL"} else ("AI SELECTED - NOT IN PANEL" if x.startswith("AI SELECTED - NOT IN PANEL") else x)
+            lambda x: "MANUAL CALL" if x in {"KEEP", "MANUAL CALL"} else ("AI SELECTED - NOT IN PANEL" if x.startswith("AI SELECTED - NOT IN PANEL") else x)
         )
     if adf is not None and not adf.empty and "assignment_status" not in adf.columns:
         adf = adf.copy()
