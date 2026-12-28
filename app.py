@@ -1475,7 +1475,6 @@ with tabs[1]:
             "clean_identifier",
             "clean_name",
             "clean_language",
-            "clean_action",
             "requested_session_date_clean",
             "priority_clean",
             "special_instructions_clean",
