@@ -1688,9 +1688,9 @@ with tabs[2]:
         )
 
         if selected_caller == "All":
-            q_df = adf[~adf["clean_action"].eq("CANCEL")].copy()
+            q_df = adf.copy()
         else:
-            q_df = adf[(adf["assigned_caller"] == selected_caller) & ~adf["clean_action"].eq("CANCEL")].copy()
+            q_df = adf[adf["assigned_caller"] == selected_caller].copy()
         c_total = len(q_df)
         c_done = int(q_df["call_outcome"].isin(DONE_OUTCOMES).sum())
         c_pending = c_total - c_done
@@ -1704,10 +1704,12 @@ with tabs[2]:
 
         st.markdown("**Calling group**")
         queue_action_view = st.radio(
-            "Show", ["Priority Queue", "Total Manual Call", "POSTPONE", "AI Selected", "Tickets"],
+            "Show", ["Priority Queue", "Total Manual Call", "POSTPONE", "AI Selected", "Tickets", "CANCEL"],
             horizontal=True, key="queue_action_view"
         )
-        if queue_action_view == "Tickets":
+        if queue_action_view == "CANCEL":
+            q_df = q_df[q_df["clean_action"].eq("CANCEL")].copy()
+        elif queue_action_view == "Tickets":
             q_df = q_df[q_df["source_tab"].eq("Tickets")].copy()
         elif queue_action_view == "AI Selected":
             q_df = q_df[q_df["clean_action"].str.contains("AI SELECTED", na=False)].copy()
