@@ -1484,23 +1484,52 @@ with tabs[1]:
         # Manual calling is the entire Manual Calling List, including KEEP,
         # POSTPONE and CANCEL. Tickets and AI-selected remain separately identifiable.
         manual_mask = adf["source_tab"].eq("Manual Calling List")
-        manual_cnt = int((manual_mask & ~adf["clean_action"].eq("CANCEL")).sum())
+        manual_cnt = int((manual_mask & adf["clean_action"].str.contains("MANUAL CALL|KEEP", regex=True, na=False) & ~adf["clean_action"].str.contains("AI SELECTED", na=False)).sum())
+        postpone_mask = manual_mask & adf["clean_action"].str.contains("POSTPONE", na=False)
+        postpone_cnt = int(postpone_mask.sum())
         ai_cnt = int((manual_mask & adf["clean_action"].str.contains("AI SELECTED", na=False)).sum())
         cancel_cnt = int((manual_mask & adf["clean_action"].eq("CANCEL")).sum())
         done_cnt = int(adf["call_outcome"].isin(DONE_OUTCOMES).sum())
 
         tickets_cnt = int((adf["source_tab"] == "Tickets").sum()) if "source_tab" in adf.columns else 0
 
-        k1, k2, k3, k4, k5, k6, k7 = st.columns(7)
+        k1, k2, k3, k4, k5, k6, k7, k8 = st.columns(8)
         k1.markdown(f"<div class='kpi-card'><div class='kpi-label'>Total Rows</div><div class='kpi-value'>{total_rows}</div></div>", unsafe_allow_html=True)
         k2.markdown(f"<div class='kpi-card teal'><div class='kpi-label'>Unique IDs</div><div class='kpi-value'>{unique_ids}</div></div>", unsafe_allow_html=True)
-        k3.markdown(f"<div class='kpi-card'><div class='kpi-label'>Manual Calling Total</div><div class='kpi-value'>{manual_cnt}</div></div>", unsafe_allow_html=True)
+        k3.markdown(f"<div class='kpi-card'><div class='kpi-label'>Manual Call + KEEP</div><div class='kpi-value'>{manual_cnt}</div></div>", unsafe_allow_html=True)
         k4.markdown(f"<div class='kpi-card teal'><div class='kpi-label'>AI Selected</div><div class='kpi-value'>{ai_cnt}</div></div>", unsafe_allow_html=True)
         k5.markdown(f"<div class='kpi-card amber'><div class='kpi-label'>CANCEL Verification</div><div class='kpi-value'>{cancel_cnt}</div></div>", unsafe_allow_html=True)
         k6.markdown(f"<div class='kpi-card rose'><div class='kpi-label'>Tickets</div><div class='kpi-value'>{tickets_cnt}</div></div>", unsafe_allow_html=True)
         k7.markdown(f"<div class='kpi-card emerald'><div class='kpi-label'>Logged / Done</div><div class='kpi-value'>{done_cnt}</div></div>", unsafe_allow_html=True)
 
-        st.caption("Manual Calling Total excludes CANCEL. CANCEL patients have their own verification tab. Tickets remain separate.")
+        k8.markdown(f"<div class='kpi-card amber'><div class='kpi-label'>POSTPONE</div><div class='kpi-value'>{postpone_cnt}</div></div>", unsafe_allow_html=True)
+        st.caption("Manual Call + KEEP, POSTPONE, AI Selected, Tickets and CANCEL are shown separately. Counts use the uploaded final_action values.")
+        st.markdown("### ⏳ POSTPONE | Meeting Snapshot")
+        st.caption("At-a-glance condition breakdown from final_action_reason in the uploaded Manual Calling List.")
+        post_rows = adf.loc[postpone_mask].copy()
+        if post_rows.empty:
+            st.info("No POSTPONE patients in the current upload.")
+        else:
+            import html as _html
+            post_rows["condition_label"] = post_rows["clean_reason"].fillna("").astype(str).str.strip().replace("", "Reason not specified")
+            breakdown = post_rows.groupby("condition_label", dropna=False).agg(
+                patients=("clean_identifier", "nunique"), rows=("clean_identifier", "size")
+            ).sort_values("patients", ascending=False)
+            st.markdown(f"**Total POSTPONE: {len(post_rows)} rows | {post_rows['clean_identifier'].nunique()} unique patients | {len(breakdown)} conditions**")
+            condition_items = list(breakdown.iterrows())
+            for offset in range(0, len(condition_items), 3):
+                card_cols = st.columns(3)
+                for j, (reason, stats) in enumerate(condition_items[offset:offset + 3]):
+                    with card_cols[j]:
+                        safe_reason = _html.escape(str(reason))
+                        st.markdown(
+                            f"<div class='kpi-card amber' style='min-height:155px;margin-bottom:12px'>"
+                            f"<div class='kpi-label' style='font-size:0.86rem;line-height:1.5;overflow-wrap:anywhere'>{safe_reason}</div>"
+                            f"<div class='kpi-value'>{int(stats['patients'])} <span style='font-size:0.8rem;color:#64748B'>patients</span></div>"
+                            f"</div>", unsafe_allow_html=True)
+            with st.expander("View POSTPONE patient details"):
+                st.dataframe(post_rows.reindex(columns=["clean_identifier", "clean_name", "clean_reason", "clean_scheduled_dt", "assigned_caller", "call_outcome"], fill_value=""), width="stretch", hide_index=True)
+
         st.markdown("#### Calling lists")
         action_view = st.radio(
             "Choose a calling group",
