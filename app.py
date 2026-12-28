@@ -1493,7 +1493,8 @@ with tabs[1]:
 
         tickets_cnt = int((adf["source_tab"] == "Tickets").sum()) if "source_tab" in adf.columns else 0
 
-        k1, k2, k3, k4, k5, k6, k7, k8 = st.columns(8)
+        k1, k2, k3, k4 = st.columns(4)
+        k5, k6, k7, k8 = st.columns(4)
         k1.markdown(f"<div class='kpi-card'><div class='kpi-label'>Total Rows</div><div class='kpi-value'>{total_rows}</div></div>", unsafe_allow_html=True)
         k2.markdown(f"<div class='kpi-card teal'><div class='kpi-label'>Unique IDs</div><div class='kpi-value'>{unique_ids}</div></div>", unsafe_allow_html=True)
         k3.markdown(f"<div class='kpi-card'><div class='kpi-label'>Manual Call + KEEP</div><div class='kpi-value'>{manual_cnt}</div></div>", unsafe_allow_html=True)
@@ -1503,7 +1504,13 @@ with tabs[1]:
         k7.markdown(f"<div class='kpi-card emerald'><div class='kpi-label'>Logged / Done</div><div class='kpi-value'>{done_cnt}</div></div>", unsafe_allow_html=True)
 
         k8.markdown(f"<div class='kpi-card amber'><div class='kpi-label'>POSTPONE</div><div class='kpi-value'>{postpone_cnt}</div></div>", unsafe_allow_html=True)
-        st.caption("Manual Call + KEEP, POSTPONE, AI Selected, Tickets and CANCEL are shown separately. Counts use the uploaded final_action values.")
+        classified_total = manual_cnt + ai_cnt + cancel_cnt + tickets_cnt + postpone_cnt
+        unmatched = total_rows - classified_total
+        if unmatched == 0:
+            st.success(f"✅ AUTO RECONCILIATION | {manual_cnt} Manual + {ai_cnt} AI + {cancel_cnt} CANCEL + {tickets_cnt} Tickets + {postpone_cnt} POSTPONE = {classified_total:,} / {total_rows:,} TOTAL | MATCH")
+        else:
+            st.warning(f"⚠️ RECONCILIATION MISMATCH | Classified {classified_total:,} vs Total {total_rows:,} | Difference: {unmatched:+,}. Check uncategorized or overlapping final_action values.")
+        st.caption("Unique IDs count distinct patients and is not added to row totals. Logged/Done is a status subset, not an additional category.")
         st.markdown("### ⏳ POSTPONE | Meeting Snapshot")
         st.caption("At-a-glance condition breakdown from final_action_reason in the uploaded Manual Calling List.")
         post_rows = adf.loc[postpone_mask].copy()
