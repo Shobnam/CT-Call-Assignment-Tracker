@@ -693,7 +693,26 @@ def _task_version(row):
     return str(row.get("ai_selected_slot_date") or row.get("ai_selected_date_display") or row.get("clean_scheduled_dt") or "")
 
 def _json_row(row):
-    return json.loads(json.dumps(row, default=str))
+    """Convert pandas/NumPy missing values to JSON null (PostgreSQL JSONB rejects NaN)."""
+    clean = {}
+    for key, value in row.items():
+        if value is None:
+            clean[str(key)] = None
+            continue
+        try:
+            missing = pd.isna(value)
+            if isinstance(missing, (bool, int)) and missing:
+                clean[str(key)] = None
+                continue
+        except (TypeError, ValueError):
+            pass
+        if isinstance(value, (datetime, pd.Timestamp)):
+            clean[str(key)] = value.isoformat()
+        elif hasattr(value, "item"):
+            clean[str(key)] = value.item()
+        else:
+            clean[str(key)] = value
+    return json.loads(json.dumps(clean, default=str, allow_nan=False))
 
 def register_pending_upload(manual_df, tickets_df):
     """Latest task replaces previous pending task per patient AND task group."""
