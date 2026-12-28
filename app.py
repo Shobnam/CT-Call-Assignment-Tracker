@@ -1832,10 +1832,6 @@ with tabs[2]:
                     st.caption("No previous-day calling history found for this patient.")
 
                 st.markdown("---")
-                journey_cols = [x for x in ["ai_total_journey_attempts", "ai_total_journey_picked", "ai_first_attempt_date", "ai_last_attempt_date", "ai_last_attempt_status", "ai_attempt_status", "ai_call_date", "ai_call_summary"] if x in rec_row.index]
-                if journey_cols:
-                    st.markdown("**AI Calling Journey / Latest AI Summary**")
-                    st.dataframe(pd.DataFrame([{"Field": x, "Value": norm_text(rec_row[x])} for x in journey_cols]), hide_index=True, width="stretch")
                 # Full 25-column context grid
                 all_25_dict = {col: rec_row.get(col, "") for col in EXPECTED_25_COLUMNS}
                 ctx_df = pd.DataFrame(
