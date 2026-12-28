@@ -672,6 +672,106 @@ def save_shared_workbook(df, duplicates_df, sheets, file_name, sheet_name,
           (file_name, sheet_name, file_bytes))
         # Workbook bytes are stored, but Pending/blank call logs are never inserted.
 
+# Cross-day pending queue. Stored in the existing shared settings table.
+PENDING_KEY = "ct_pending_tasks_v2"
+
+def _task_group(row):
+    if str(row.get("source_tab", "")) == "Tickets":
+        return "Tickets"
+    if "AI SELECTED" in str(row.get("clean_action", "")).upper():
+        return "AI Selected"
+    return ""
+
+def _task_key(row):
+    group = _task_group(row)
+    identifier = norm_id(row.get("clean_identifier", ""))
+    return f"{group}|{identifier}" if group and identifier else ""
+
+def _task_version(row):
+    if _task_group(row) == "Tickets":
+        return str(row.get("ticket_id_clean") or row.get("requested_session_date_clean") or "")
+    return str(row.get("ai_selected_slot_date") or row.get("ai_selected_date_display") or row.get("clean_scheduled_dt") or "")
+
+def _json_row(row):
+    return json.loads(json.dumps(row, default=str))
+
+def register_pending_upload(manual_df, tickets_df):
+    """Latest task replaces previous pending task per patient AND task group."""
+    tasks = load_setting(PENDING_KEY, {})
+    frames = [manual_df]
+    if tickets_df is not None and not tickets_df.empty:
+        frames.append(tickets_df)
+    for frame in frames:
+        for row in frame.to_dict("records"):
+            key = _task_key(row)
+            if not key:
+                continue
+            version = _task_version(row)
+            old = tasks.get(key)
+            if old and old.get("version") == version:
+                # Same task: retain completion; update patient details.
+                done = bool(old.get("done"))
+            else:
+                done = False
+            tasks[key] = {"version": version, "done": done, "row": _json_row(row)}
+    save_setting(PENDING_KEY, tasks)
+
+def mark_pending_task_done(row):
+    key = _task_key(row)
+    if not key:
+        return
+    tasks = load_setting(PENDING_KEY, {})
+    if key in tasks:
+        tasks[key]["done"] = True
+        save_setting(PENDING_KEY, tasks)
+
+def merge_pending_tasks(manual_df, tickets_df):
+    """Keep current manual queue and latest unfinished AI/ticket tasks across days."""
+    tasks = load_setting(PENDING_KEY, {})
+    current = [manual_df]
+    if tickets_df is not None and not tickets_df.empty:
+        current.append(tickets_df)
+    combined = pd.concat(current, ignore_index=True, sort=False)
+    # AI selected and Tickets are rendered from persistent task registry only.
+    ordinary = combined[combined.apply(lambda r: not bool(_task_key(r)), axis=1)].copy()
+    pending = [v["row"] for v in tasks.values() if not v.get("done") and v.get("row")]
+    if pending:
+        ordinary = pd.concat([ordinary, pd.DataFrame(pending)], ignore_index=True, sort=False)
+    return ordinary.fillna("")
+
+def _date_only(value):
+    try:
+        d = pd.to_datetime(value, errors="coerce")
+        return d.date() if pd.notna(d) else None
+    except (ValueError, TypeError):
+        return None
+
+def queue_priority(row):
+    from datetime import timedelta
+    today = today_ist()
+    action = str(row.get("clean_action", "")).upper()
+    source = str(row.get("source_tab", ""))
+    panel_date = _date_only(row.get("clean_scheduled_dt"))
+    ticket_date = _date_only(row.get("requested_session_date_clean"))
+    ai_date = _date_only(row.get("ai_selected_slot_date") or row.get("ai_selected_date_display"))
+    if source == "Manual Calling List" and "AI SELECTED" not in action and panel_date == today + timedelta(days=1):
+        return 1, "Tomorrow Panel"
+    if source == "Tickets" and ticket_date == today:
+        return 2, "Ticket Today"
+    if source == "Tickets" and ticket_date == today + timedelta(days=1):
+        return 3, "Ticket Tomorrow"
+    if "AI SELECTED" in action and ai_date == today:
+        return 4, "AI Slot Today"
+    if "AI SELECTED" in action and ai_date == today + timedelta(days=1):
+        return 5, "AI Slot Tomorrow"
+    if source == "Manual Calling List" and "AI SELECTED" not in action and panel_date == today + timedelta(days=2):
+        return 6, "Panel Day After Tomorrow"
+    if source == "Tickets":
+        return 7, "Remaining Tickets"
+    if "AI SELECTED" in action:
+        return 8, "Remaining AI Slots"
+    return 9, "Other Manual Calls"
+
 def load_latest_upload_metadata():
     """Shared PostgreSQL metadata visible across browsers, even on later days."""
     with pg_connect() as conn:
@@ -1054,17 +1154,9 @@ def _run_assignment(force_fresh: bool = False) -> None:
         if "source_tab" in prev_adf.columns and (prev_adf["source_tab"] == "Tickets").any():
             tickets_base_df = prev_adf[prev_adf["source_tab"] == "Tickets"].copy()
             st.session_state["tickets_loaded_df"] = tickets_base_df
-    if tickets_base_df is not None and not tickets_base_df.empty:
-        merged_tickets = _merge_saved_logs(tickets_base_df)
-        for col in merged.columns:
-            if col not in merged_tickets.columns:
-                merged_tickets[col] = ""
-        for col in merged_tickets.columns:
-            if col not in merged.columns:
-                merged[col] = ""
-        combined_input = pd.concat([merged, merged_tickets], ignore_index=True)
-    else:
-        combined_input = merged
+    combined_input = merge_pending_tasks(merged, tickets_base_df)
+    # Merge today's logs for carried-forward rows as well.
+    combined_input = _merge_saved_logs(combined_input)
 
     assigned_df, unknown_lang_map = assign_calls_balanced(
         df=combined_input,
@@ -1203,6 +1295,7 @@ with tabs[0]:
                     file_bytes=file_bytes,
                     db_path=DB_PATH,
                 )
+                register_pending_upload(df_loaded, t_loaded)
                 _run_assignment(force_fresh=False)
                 st.success(f"Loaded & shared `{uploaded_file.name}` (Manual: {len(df_loaded)} rows, Tickets: {len(t_loaded)} rows) for all users.")
 
@@ -1239,6 +1332,7 @@ with tabs[0]:
                         file_bytes=file_bytes,
                         db_path=DB_PATH,
                     )
+                    register_pending_upload(df_loaded, t_loaded)
                     _run_assignment(force_fresh=True)
                     st.rerun()
 
@@ -1530,22 +1624,31 @@ with tabs[2]:
 
         st.markdown("**Calling group**")
         queue_action_view = st.radio(
-            "Show", ["Manual Calling", "AI Selected", "Tickets"],
+            "Show", ["Priority Queue", "Manual Call + KEEP", "POSTPONE", "AI Selected", "Tickets"],
             horizontal=True, key="queue_action_view"
         )
         if queue_action_view == "Tickets":
             q_df = q_df[q_df["source_tab"].eq("Tickets")].copy()
         elif queue_action_view == "AI Selected":
-            q_df = q_df[
-                q_df["source_tab"].eq("Manual Calling List")
-                & q_df["clean_action"].str.contains("AI SELECTED", na=False)
-            ].copy()
-        else:
-            q_df = q_df[
-                q_df["source_tab"].eq("Manual Calling List")
-                & ~q_df["clean_action"].str.contains("AI SELECTED", na=False)
-                & ~q_df["clean_action"].eq("CANCEL")
-            ].copy()
+            q_df = q_df[q_df["clean_action"].str.contains("AI SELECTED", na=False)].copy()
+        elif queue_action_view == "POSTPONE":
+            q_df = q_df[q_df["clean_action"].str.contains("POSTPONE", na=False)].copy()
+        elif queue_action_view == "Manual Call + KEEP":
+            q_df = q_df[q_df["source_tab"].eq("Manual Calling List") &
+                        q_df["clean_action"].str.contains("MANUAL CALL|KEEP", regex=True, na=False) &
+                        ~q_df["clean_action"].str.contains("AI SELECTED", na=False)].copy()
+        if not q_df.empty:
+            priority_info = q_df.apply(queue_priority, axis=1)
+            q_df["priority"] = priority_info.map(lambda x: x[0])
+            q_df["priority_group"] = priority_info.map(lambda x: x[1])
+            q_df = q_df.sort_values(["priority", "row_order"], kind="stable")
+        if queue_action_view == "POSTPONE" and not q_df.empty:
+            st.warning("POSTPONE: Verification needed. Conditions below come directly from final_action_reason.")
+            reason_counts = q_df["clean_reason"].fillna("No reason provided").value_counts()
+            st.dataframe(pd.DataFrame({"Condition / Rule": reason_counts.index,
+                                       "Patients": reason_counts.values}),
+                         hide_index=True, width="stretch")
+        st.caption("Priority: Tomorrow Panel → Ticket Today → Ticket Tomorrow → AI Today → AI Tomorrow → Panel Day After Tomorrow → Remaining Tickets → Remaining AI → Other Manual")
         # Quick filter inside caller queue
         qf1, qf2 = st.columns([1.2, 2.0])
         with qf1:
@@ -1573,6 +1676,7 @@ with tabs[2]:
 
         # Compact table with required columns + Final Action Reason + Call Outcome + Comment
         compact_cols = [
+            "priority_group",
             "row_uid",
             "assigned_caller",
             "clean_identifier",
@@ -1613,7 +1717,7 @@ with tabs[2]:
             st.caption("No matching records in current filter.")
         else:
             row_options = {
-                f"{r.clean_identifier} — {r.clean_name} [{r.clean_action}]": r.row_uid
+                f"{r.clean_identifier} — {r.clean_name} [{r.clean_action}] ({r.row_uid})": r.row_uid
                 for r in disp_df.itertuples()
             }
             picked_label = st.selectbox(
@@ -1733,6 +1837,7 @@ with tabs[2]:
                             next_call_date=next_dt_str.strip(),
                             db_path=DB_PATH,
                         )
+                        mark_pending_task_done(rec_row.to_dict())
                         _run_assignment(force_fresh=False)
                         st.success(f"Saved entry for `{rec_row['clean_identifier']}`.")
                         st.rerun()
@@ -2115,6 +2220,7 @@ with tabs[7]:
                             called_to="Patient & Caregiver" if cp and cg else ("Patient" if cp else "Caregiver"),
                             db_path=DB_PATH,
                         )
+                        mark_pending_task_done(row.to_dict())
                         _run_assignment(force_fresh=False)
                         st.success("CANCEL verification outcome saved.")
                         st.rerun()
