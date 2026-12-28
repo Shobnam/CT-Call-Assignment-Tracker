@@ -212,18 +212,15 @@ def load_tickets_data(
     Loads the `Tickets` sheet from the uploaded workbook and builds a clean,
     JSON-safe DataFrame containing normalized ticket fields.
     """
-    excel_file = pd.ExcelFile(io.BytesIO(file_bytes), engine="openpyxl")
-    sheets = excel_file.sheet_names
-    ticket_candidates = [s for s in sheets if str(s).strip().lower() in {"tickets", "ticket"}]
-    target_sheet = (
-        sheet_name
-        if sheet_name in sheets
-        else (ticket_candidates[0] if ticket_candidates else None)
-    )
-    if not target_sheet:
-        return pd.DataFrame()
-
-    raw_tdf = pd.read_excel(excel_file, sheet_name=target_sheet)
+    if file_bytes[:2] != b"PK":
+        # Standalone ticket CSV, with UTF-8 BOM support.
+        raw_tdf = pd.read_csv(io.BytesIO(file_bytes), encoding="utf-8-sig", dtype=str)
+    else:
+        excel_file = pd.ExcelFile(io.BytesIO(file_bytes), engine="openpyxl")
+        sheets = excel_file.sheet_names
+        ticket_candidates = [name for name in sheets if str(name).strip().lower() in {"tickets", "ticket"}]
+        target_sheet = sheet_name if sheet_name in sheets else (ticket_candidates[0] if ticket_candidates else sheets[0])
+        raw_tdf = pd.read_excel(excel_file, sheet_name=target_sheet, dtype=str)
     if raw_tdf is None or raw_tdf.empty:
         return pd.DataFrame()
 
@@ -1362,6 +1359,34 @@ with tabs[0]:
                     st.rerun()
 
         st.markdown("---")
+        st.subheader("Separate Ticket File Upload")
+        st.caption("Upload a Tickets Excel (.xlsx) or CSV separately. It will not replace the Daily CT workbook. Latest ticket per patient is kept pending until a valid outcome is saved.")
+        ticket_upload = st.file_uploader("Upload Tickets (.xlsx / .csv)", type=["xlsx", "csv"], key="separate_ticket_uploader")
+        if ticket_upload is not None:
+            import hashlib
+            ticket_bytes = ticket_upload.getvalue()
+            ticket_sig = hashlib.sha256(ticket_bytes).hexdigest()
+            if st.button("Import Ticket File", type="primary", key="import_separate_tickets"):
+                try:
+                    ticket_frame = load_tickets_data(ticket_bytes)
+                    if ticket_frame.empty:
+                        st.error("No ticket rows found. Check the ticket file columns.")
+                    elif not ticket_frame["clean_identifier"].astype(str).str.strip().ne("").any():
+                        st.error("Patient ID column missing or empty in ticket file.")
+                    else:
+                        register_pending_upload(pd.DataFrame(), ticket_frame)
+                        st.session_state["separate_ticket_sig"] = ticket_sig
+                        st.session_state["separate_ticket_file"] = ticket_upload.name
+                        if st.session_state.get("raw_loaded_df") is not None:
+                            _run_assignment(force_fresh=False)
+                        st.success(f"Imported {len(ticket_frame)} ticket rows from {ticket_upload.name}. Pending tickets are shared in PostgreSQL.")
+                        st.rerun()
+                except (ValueError, KeyError, UnicodeError) as exc:
+                    st.error(f"Ticket file could not be read: {exc}")
+        if st.session_state.get("separate_ticket_file"):
+            st.caption(f"Last separate ticket file imported in this session: {st.session_state['separate_ticket_file']}")
+
+        st.markdown("---")
         st.subheader("2. Language Fallback / Alias & Ask Option")
         st.caption("Default rule maps `PUNJABI` & `OTHERS:PUNJABI` → `HINDI`. Add custom mappings below:")
 
@@ -2144,19 +2169,11 @@ with tabs[6]:
         if isinstance(upload_day, str):
             upload_day = datetime.fromisoformat(upload_day[:10]).date()
         st.caption(f"Workbook uploaded: {upload_day.strftime('%d-%b-%Y')} | Slot Available is upload date +2, +3, +4 calendar days (not verified live slots).")
-        cols = st.columns(5)
-        cols[0].metric("Unique AI Patients", ai_df["identifier"].nunique())
-        for index, category in enumerate(AI_CATEGORIES):
-            count = int(ai_df["calling_category"].str.contains(category, regex=False, na=False).sum())
-            cols[index + 1].metric(f"Category {index + 1}", count)
-        st.markdown("#### Category-wise patient counts")
-        counts = pd.DataFrame({"Calling Category": AI_CATEGORIES,
-            "Unique Patients": [int(ai_df["calling_category"].str.contains(cat, regex=False, na=False).sum())
-                                for cat in AI_CATEGORIES]})
-        st.dataframe(counts, width="stretch", hide_index=True)
+        categories_available = sorted(ai_df["calling_category"].dropna().astype(str).str.strip().loc[lambda x: x.ne("")].unique().tolist())
+        st.metric("Unique AI Patients", ai_df["identifier"].nunique())
         fc, fs, fq = st.columns([1.6, 1.2, 1.3])
         with fc:
-            selected_categories = st.multiselect("Calling Category", AI_CATEGORIES, key="ai_cat_filter")
+            selected_categories = st.multiselect("Calling Category", categories_available, key="ai_cat_filter")
         with fs:
             selected_statuses = st.multiselect("Engagement Status",
                 sorted(ai_df["engagement_status"].dropna().astype(str).unique().tolist())
@@ -2166,7 +2183,7 @@ with tabs[6]:
         filtered = ai_df.copy()
         if selected_categories:
             filtered = filtered[filtered["calling_category"].apply(
-                lambda text: any(category in text for category in selected_categories))]
+                lambda text: str(text).strip() in selected_categories)]
         if selected_statuses and "engagement_status" in filtered.columns:
             filtered = filtered[filtered["engagement_status"].astype(str).isin(selected_statuses)]
         if search_ai.strip():
