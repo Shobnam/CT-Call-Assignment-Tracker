@@ -1529,13 +1529,23 @@ with tabs[2]:
             st.progress(min(max(c_done / c_total, 0.0), 1.0), text=f"Completion: {c_done}/{c_total}")
 
         st.markdown("**Calling group**")
-        queue_action_view = st.radio("Show", ["All", "MANUAL CALL", "KEEP", "POSTPONE", "AI SELECTED", "TICKETS"], horizontal=True, key="queue_action_view")
-        if queue_action_view == "TICKETS":
+        queue_action_view = st.radio(
+            "Show", ["Manual Calling", "AI Selected", "Tickets"],
+            horizontal=True, key="queue_action_view"
+        )
+        if queue_action_view == "Tickets":
             q_df = q_df[q_df["source_tab"].eq("Tickets")].copy()
-        elif queue_action_view == "AI SELECTED":
-            q_df = q_df[q_df["clean_action"].str.contains("AI SELECTED", na=False)].copy()
-        elif queue_action_view != "All":
-            q_df = q_df[q_df["clean_action"].eq(queue_action_view)].copy()
+        elif queue_action_view == "AI Selected":
+            q_df = q_df[
+                q_df["source_tab"].eq("Manual Calling List")
+                & q_df["clean_action"].str.contains("AI SELECTED", na=False)
+            ].copy()
+        else:
+            q_df = q_df[
+                q_df["source_tab"].eq("Manual Calling List")
+                & ~q_df["clean_action"].str.contains("AI SELECTED", na=False)
+                & ~q_df["clean_action"].eq("CANCEL")
+            ].copy()
         # Quick filter inside caller queue
         qf1, qf2 = st.columns([1.2, 2.0])
         with qf1:
