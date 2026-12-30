@@ -90,13 +90,6 @@ AVAILABILITY_STATUSES: List[str] = [
 ]
 
 AI_SHEET_NAME = "Daily AI Calling List"
-AI_CATEGORIES = [
-    "1. CT SCHEDULED DAY AFTER TOMORROW",
-    "2. PLAN 7+ DAYS - ZERO CT COMPLETED",
-    "3. ZERO CT - ELIGIBLE ENGAGEMENT STATUS",
-    "4. CT BELOW PLAN EXPECTATION",
-]
-
 IST = timezone(timedelta(hours=5, minutes=30))
 PENDING_KEY = "ct_pending_tasks_v2"
 DB_PATH = "call_tracker.db"
@@ -1036,8 +1029,9 @@ def _run_assignment(force_fresh: bool = False) -> None:
 
     for idx in assigned_df.index:
         uid = str(assigned_df.at[idx, "row_uid"])
+        has_log = (str(assigned_df.at[idx, "call_outcome"]) != "Pending") or bool(str(assigned_df.at[idx, "comment"]).strip())
         saved = saved_reassignments.get(uid)
-        if saved:
+        if saved and not has_log:
             assigned_df.at[idx, "assigned_caller"] = saved["to"]
             assigned_df.at[idx, "reassigned_from"] = saved["from"]
             assigned_df.at[idx, "assignment_basis"] = "Saved Half-Day Reassignment"
@@ -1203,8 +1197,7 @@ with tabs[0]:
                     st.session_state["shared_uploaded_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                     save_shared_workbook(df_loaded, dups_loaded, sheets_now, uploaded_file.name, chosen_sheet, t_loaded, file_bytes, DB_PATH)
                     register_pending_upload(df_loaded, t_loaded)
-                    save_setting("reassignments_" + str(today_ist()), {}, DB_PATH)
-                    _run_assignment(force_fresh=True)
+                    _run_assignment(force_fresh=False)
                     st.rerun()
 
         st.markdown("---")
@@ -1480,11 +1473,13 @@ with tabs[2]:
             st.dataframe(pd.DataFrame({"Condition / Rule": reason_counts.index, "Patients": reason_counts.values}), hide_index=True, width="stretch")
         st.caption("Priority: Tomorrow Panel → Ticket Today → Ticket Tomorrow → AI Today → AI Tomorrow → Panel Day After Tomorrow → Remaining Tickets → Remaining AI → Other Manual")
 
-        qf1, qf2 = st.columns([1.2, 2.0])
+        qf1, qf2, qf3 = st.columns([1.1, 1.8, 1.1])
         with qf1:
             q_act_filter = st.multiselect("Filter Final Action", options=sorted(q_df["action_filter_group"].unique()), default=[], key=f"q_act_{selected_caller}")
         with qf2:
             q_search = st.text_input("Search Identifier / Patient Name", key=f"q_search_{selected_caller}")
+        with qf3:
+            logged_filter = st.radio("Log Status", options=["All", "Logged / Done", "Pending"], horizontal=True, key=f"q_logged_{selected_caller}")
 
         disp_df = q_df.copy()
         if q_act_filter:
@@ -1492,6 +1487,10 @@ with tabs[2]:
         if q_search.strip():
             qs = q_search.strip().lower()
             disp_df = disp_df[disp_df["clean_identifier"].str.lower().str.contains(qs, na=False) | disp_df["clean_name"].str.lower().str.contains(qs, na=False)]
+        if logged_filter == "Logged / Done":
+            disp_df = disp_df[disp_df["call_outcome"].isin(DONE_OUTCOMES)]
+        elif logged_filter == "Pending":
+            disp_df = disp_df[~disp_df["call_outcome"].isin(DONE_OUTCOMES)]
 
         compact_cols = ["priority_group", "row_uid", "assigned_caller", "clean_identifier", "clean_name", "clean_language", "clean_action", "clean_reason", "session_slot", "clean_phone", "call_outcome", "called_to", "comment"]
         reassigned_rows = adf[adf["reassigned_from"].fillna("").astype(str).str.strip() != ""].copy()
@@ -1645,7 +1644,8 @@ with tabs[3]:
                 st.session_state["assigned_df"] = reassigned_df
                 saved_moves = load_setting("reassignments_" + str(today_ist()), {}, DB_PATH)
                 for r in reassigned_df.itertuples():
-                    if str(r.reassigned_from or "").strip() and str(r.assignment_basis).startswith("Uniform Reassignment"):
+                    has_log = (str(r.call_outcome) != "Pending") or bool(str(r.comment).strip())
+                    if not has_log and str(r.reassigned_from or "").strip() and str(r.assignment_basis).startswith("Uniform Reassignment"):
                         saved_moves[str(r.row_uid)] = {"from": str(r.reassigned_from), "to": str(r.assigned_caller)}
                 save_setting("reassignments_" + str(today_ist()), saved_moves, DB_PATH)
                 st.success(f"Uniformly reassigned **{moved_cnt}** pending rows across active callers!")
