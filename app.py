@@ -4,7 +4,6 @@ import hashlib
 import html as _html
 import io
 import json
-import zipfile
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -671,6 +670,7 @@ def assign_calls_balanced(
     active_callers = [r._asdict() for r in callers_df.itertuples() if is_caller_active(str(r.availability))]
     active_by_name_lower = {str(c["caller"]).strip().lower(): c["caller"] for c in active_callers}
     active_names = [c["caller"] for c in active_callers]
+    caller_by_name = {c["caller"]: c for c in active_callers}
 
     load_counts: Dict[str, int] = {name: 0 for name in active_names}
     lang_counts: Dict[Tuple[str, str], int] = {}
@@ -728,31 +728,37 @@ def assign_calls_balanced(
                 matched_candidates.append((c["caller"], tier))
 
         if matched_candidates:
+            eligible_names = [name for name, _ in matched_candidates]
             best_tier = min(tier for _, tier in matched_candidates)
             tier_pool = [name for name, tier in matched_candidates if tier == best_tier]
 
-            min_lang_all = min(lang_counts.get((name, resolved_lang), 0) for name, _ in matched_candidates)
-            tier_min_lang = min(lang_counts.get((name, resolved_lang), 0) for name in tier_pool)
-            if len(tier_pool) == 1 and (tier_min_lang - min_lang_all) >= 25:
-                pool = [name for name, _ in matched_candidates]
+            avg_eligible_load = sum(load_counts.get(n, 0) for n in eligible_names) / max(len(eligible_names), 1)
+            overloaded_tier = all(load_counts.get(n, 0) > avg_eligible_load + 35 for n in tier_pool)
+
+            if overloaded_tier and len(eligible_names) > 1:
+                pool = eligible_names
+                key_fn = lambda name: (
+                    load_counts.get(name, 0),
+                    lang_counts.get((name, resolved_lang), 0),
+                    active_names.index(name),
+                )
             else:
                 pool = tier_pool
-
-            chosen_caller = min(
-                pool,
-                key=lambda name: (
+                key_fn = lambda name: (
                     lang_counts.get((name, resolved_lang), 0),
                     load_counts.get(name, 0),
                     active_names.index(name),
-                ),
-            )
+                )
+
+            chosen_caller = min(pool, key=key_fn)
             assigned_caller_list.append(chosen_caller)
             load_counts[chosen_caller] += 1
             lang_counts[(chosen_caller, resolved_lang)] = lang_counts.get((chosen_caller, resolved_lang), 0) + 1
+            chosen_tier = _caller_language_tier(caller_by_name[chosen_caller], resolved_lang)
             tier_labels = {1: "Primary", 2: "Secondary 1", 3: "Tertiary", 4: "Quaternary"}
             alias_note = f" (from {raw_lang})" if resolved_lang != raw_lang else ""
             match_reason_list.append(
-                f"{tier_labels.get(best_tier, best_tier)} Match [{resolved_lang}{alias_note}] (Load={load_counts[chosen_caller] - 1})"
+                f"{tier_labels.get(chosen_tier or best_tier, best_tier)} Match [{resolved_lang}{alias_note}] (Load={load_counts[chosen_caller] - 1})"
             )
         else:
             min_load = min(load_counts.get(name, 0) for name in active_names)
@@ -812,12 +818,18 @@ def apply_uniform_reassignment(df: pd.DataFrame, callers_df: pd.DataFrame) -> Tu
         prev_caller = str(updated.at[idx, "assigned_caller"])
         target_lang = str(updated.at[idx, "resolved_language"])
 
+        lang_eligible = [
+            name for name in receivers
+            if _caller_language_tier(caller_rows.get(name, {}), target_lang) is not None
+        ]
+        candidate_pool = lang_eligible if lang_eligible else receivers
+
         def _sort_key(name: str) -> Tuple[int, int, int, int]:
             tier = _caller_language_tier(caller_rows.get(name, {}), target_lang)
             lang_rank = tier if tier is not None else 99
             return (total_counts.get(name, 0), pending_counts.get(name, 0), lang_rank, receivers.index(name))
 
-        chosen = min(receivers, key=_sort_key)
+        chosen = min(candidate_pool, key=_sort_key)
         prev_history = str(updated.at[idx, "reassigned_from"] or "").strip()
         history_parts = [p for p in prev_history.split(" -> ") if p]
         if not history_parts or history_parts[-1] != prev_caller:
