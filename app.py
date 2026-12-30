@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import hashlib
+import html as _html
 import io
 import json
-import sqlite3
 import zipfile
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
@@ -476,7 +477,7 @@ def load_tickets_data(file_bytes: bytes, sheet_name: Optional[str] = None) -> pd
     c_req_dt = _pick_col(["requested sessions date", "requested session date", "requested_sessions_date"])
     c_onb_dt = _pick_col(["patient onboarding/ renewal start date", "patient onboarding / renewal start date", "onboarding_date"])
     c_lang = _pick_col(["language preference", "language_preference", "language"])
-    c_inst = _pick_col(["special instructions", "special instructions", "instructions"])
+    c_inst = _pick_col(["special instructions", "special_instructions", "instructions"])
     c_prio = _pick_col(["priority"])
     c_status = _pick_col(["status"])
     c_remarks = _pick_col(["remarks", "comment"])
@@ -670,12 +671,24 @@ def assign_calls_balanced(
     active_callers = [r._asdict() for r in callers_df.itertuples() if is_caller_active(str(r.availability))]
     active_by_name_lower = {str(c["caller"]).strip().lower(): c["caller"] for c in active_callers}
     active_names = [c["caller"] for c in active_callers]
+
     load_counts: Dict[str, int] = {name: 0 for name in active_names}
+    lang_counts: Dict[Tuple[str, str], int] = {}
 
     assigned_caller_list: List[str] = []
     match_reason_list: List[str] = []
     resolved_lang_list: List[str] = []
     unknown_lang_ids: Dict[str, List[str]] = {}
+
+    locked_caller_by_uid: Dict[str, str] = {}
+    for row in df.itertuples():
+        uid = row.row_uid
+        prev_caller = existing_assignments.get(uid, "")
+        if uid in locked_row_uids and prev_caller in active_names:
+            locked_caller_by_uid[uid] = prev_caller
+            load_counts[prev_caller] += 1
+            rl = resolve_target_language(row.clean_language, aliases)
+            lang_counts[(prev_caller, rl)] = lang_counts.get((prev_caller, rl), 0) + 1
 
     for row in df.itertuples():
         uid = row.row_uid
@@ -683,10 +696,9 @@ def assign_calls_balanced(
         resolved_lang = resolve_target_language(raw_lang, aliases)
         resolved_lang_list.append(resolved_lang)
 
-        prev_caller = existing_assignments.get(uid, "")
-        if uid in locked_row_uids and prev_caller in active_names:
+        if uid in locked_caller_by_uid:
+            prev_caller = locked_caller_by_uid[uid]
             assigned_caller_list.append(prev_caller)
-            load_counts[prev_caller] += 1
             match_reason_list.append(f"Sticky (Activity Log) -> {prev_caller}")
             continue
 
@@ -700,6 +712,7 @@ def assign_calls_balanced(
             if matched_pref:
                 assigned_caller_list.append(matched_pref)
                 load_counts[matched_pref] += 1
+                lang_counts[(matched_pref, resolved_lang)] = lang_counts.get((matched_pref, resolved_lang), 0) + 1
                 match_reason_list.append(f"Preferred Caller -> {matched_pref}")
                 continue
 
@@ -717,9 +730,25 @@ def assign_calls_balanced(
         if matched_candidates:
             best_tier = min(tier for _, tier in matched_candidates)
             tier_pool = [name for name, tier in matched_candidates if tier == best_tier]
-            chosen_caller = min(tier_pool, key=lambda name: (load_counts.get(name, 0), active_names.index(name)))
+
+            min_lang_all = min(lang_counts.get((name, resolved_lang), 0) for name, _ in matched_candidates)
+            tier_min_lang = min(lang_counts.get((name, resolved_lang), 0) for name in tier_pool)
+            if len(tier_pool) == 1 and (tier_min_lang - min_lang_all) >= 25:
+                pool = [name for name, _ in matched_candidates]
+            else:
+                pool = tier_pool
+
+            chosen_caller = min(
+                pool,
+                key=lambda name: (
+                    lang_counts.get((name, resolved_lang), 0),
+                    load_counts.get(name, 0),
+                    active_names.index(name),
+                ),
+            )
             assigned_caller_list.append(chosen_caller)
             load_counts[chosen_caller] += 1
+            lang_counts[(chosen_caller, resolved_lang)] = lang_counts.get((chosen_caller, resolved_lang), 0) + 1
             tier_labels = {1: "Primary", 2: "Secondary 1", 3: "Tertiary", 4: "Quaternary"}
             alias_note = f" (from {raw_lang})" if resolved_lang != raw_lang else ""
             match_reason_list.append(
@@ -732,6 +761,7 @@ def assign_calls_balanced(
             if chosen_caller != "Unassigned":
                 assigned_caller_list.append(chosen_caller)
                 load_counts[chosen_caller] += 1
+                lang_counts[(chosen_caller, resolved_lang)] = lang_counts.get((chosen_caller, resolved_lang), 0) + 1
                 match_reason_list.append(f"Fallback Balanced [{resolved_lang}] (Load={min_load})")
             else:
                 assigned_caller_list.append("Unassigned")
@@ -759,7 +789,8 @@ def get_reassignment_pool(df: pd.DataFrame, callers_df: pd.DataFrame) -> Tuple[p
     if not eligible_receivers:
         eligible_receivers = [str(r.caller) for r in callers_df.itertuples() if is_caller_active(str(r.availability))]
     pool_mask = df["assigned_caller"].isin(inactive_or_half_leave) & (df["call_outcome"].fillna("Pending") == "Pending")
-    return df[pool_mask].copy(), sorted(inactive_or_half_leave), eligible_receivers
+    pool_df = df[pool_mask].sort_values(["assigned_caller", "row_order"], kind="stable").copy()
+    return pool_df, sorted(inactive_or_half_leave), eligible_receivers
 
 
 def apply_uniform_reassignment(df: pd.DataFrame, callers_df: pd.DataFrame) -> Tuple[pd.DataFrame, int]:
@@ -767,8 +798,12 @@ def apply_uniform_reassignment(df: pd.DataFrame, callers_df: pd.DataFrame) -> Tu
     if pool_df.empty or not receivers:
         return df.copy(), 0
     updated = df.copy()
+    total_counts: Dict[str, int] = {
+        name: int((updated["assigned_caller"] == name).sum())
+        for name in receivers
+    }
     pending_counts: Dict[str, int] = {
-        name: int(((updated["assigned_caller"] == name) & (updated["call_outcome"] == "Pending")).sum())
+        name: int(((updated["assigned_caller"] == name) & (updated["call_outcome"].fillna("Pending") == "Pending")).sum())
         for name in receivers
     }
     caller_rows = {str(r.caller): r._asdict() for r in callers_df.itertuples()}
@@ -777,9 +812,10 @@ def apply_uniform_reassignment(df: pd.DataFrame, callers_df: pd.DataFrame) -> Tu
         prev_caller = str(updated.at[idx, "assigned_caller"])
         target_lang = str(updated.at[idx, "resolved_language"])
 
-        def _sort_key(name: str) -> Tuple[int, int, int]:
+        def _sort_key(name: str) -> Tuple[int, int, int, int]:
             tier = _caller_language_tier(caller_rows.get(name, {}), target_lang)
-            return (pending_counts.get(name, 0), tier if tier is not None else 99, receivers.index(name))
+            lang_rank = tier if tier is not None else 99
+            return (total_counts.get(name, 0), pending_counts.get(name, 0), lang_rank, receivers.index(name))
 
         chosen = min(receivers, key=_sort_key)
         prev_history = str(updated.at[idx, "reassigned_from"] or "").strip()
@@ -789,7 +825,9 @@ def apply_uniform_reassignment(df: pd.DataFrame, callers_df: pd.DataFrame) -> Tu
         updated.at[idx, "reassigned_from"] = " -> ".join(history_parts)
         updated.at[idx, "assigned_caller"] = chosen
         updated.at[idx, "assignment_basis"] = f"Uniform Reassignment (from {prev_caller})"
-        pending_counts[chosen] = pending_counts.get(chosen, 0) + 1
+        total_counts[chosen] = total_counts.get(chosen, 0) + 1
+        if str(updated.at[idx, "call_outcome"] or "Pending") == "Pending":
+            pending_counts[chosen] = pending_counts.get(chosen, 0) + 1
         reassigned_count += 1
     return updated, reassigned_count
 
@@ -1113,7 +1151,6 @@ with tabs[0]:
         )
         if uploaded_file is not None:
             file_bytes = uploaded_file.getvalue()
-            import hashlib
             sig = (uploaded_file.name, hashlib.sha256(file_bytes).hexdigest())
             if st.session_state["file_sig"] != sig:
                 active_sh = "Manual Calling List"
@@ -1154,6 +1191,7 @@ with tabs[0]:
                     st.session_state["shared_uploaded_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                     save_shared_workbook(df_loaded, dups_loaded, sheets_now, uploaded_file.name, chosen_sheet, t_loaded, file_bytes, DB_PATH)
                     register_pending_upload(df_loaded, t_loaded)
+                    save_setting("reassignments_" + str(today_ist()), {}, DB_PATH)
                     _run_assignment(force_fresh=True)
                     st.rerun()
 
@@ -1162,7 +1200,6 @@ with tabs[0]:
         st.caption("Upload a Tickets Excel (.xlsx) or CSV separately. It will not replace the Daily CT workbook. Latest ticket per patient is kept pending until a valid outcome is saved.")
         ticket_upload = st.file_uploader("Upload Tickets (.xlsx / .csv)", type=["xlsx", "csv"], key="separate_ticket_uploader")
         if ticket_upload is not None:
-            import hashlib
             ticket_bytes = ticket_upload.getvalue()
             ticket_sig = hashlib.sha256(ticket_bytes).hexdigest()
             if st.button("Import Ticket File", type="primary", key="import_separate_tickets"):
@@ -1331,7 +1368,6 @@ with tabs[1]:
         if post_rows.empty:
             st.info("No POSTPONE patients in the current upload.")
         else:
-            import html as _html
             post_rows["condition_label"] = post_rows["clean_reason"].fillna("").astype(str).str.strip().replace("", "Reason not specified")
             breakdown = post_rows.groupby("condition_label", dropna=False).agg(patients=("clean_identifier", "nunique"), rows=("clean_identifier", "size")).sort_values("patients", ascending=False)
             condition_items = list(breakdown.iterrows())
@@ -1466,7 +1502,9 @@ with tabs[2]:
         if disp_df.empty:
             st.caption("No matching records in current filter.")
         else:
-            row_options = {f"{r.clean_identifier} — {r.clean_name} [{r.clean_action}] ({r.row_uid})": r.row_uid for r in disp_df.itertuples()}
+            show_dup_rows = st.checkbox("Show duplicate rows for same ID in selector", value=False, key=f"show_dup_rows_{selected_caller}")
+            selector_df = disp_df if show_dup_rows else disp_df.drop_duplicates(subset=["clean_identifier"], keep="first")
+            row_options = {f"{r.clean_identifier} — {r.clean_name} [{r.clean_action}] ({r.row_uid})": r.row_uid for r in selector_df.itertuples()}
             picked_label = st.selectbox("Select Identifier to Log Action & Inspect Full Details", options=list(row_options.keys()), key=f"pick_row_{selected_caller}")
             picked_uid = row_options[picked_label]
             rec_row = adf[adf["row_uid"] == picked_uid].iloc[0]
@@ -1506,14 +1544,31 @@ with tabs[2]:
             with right_form:
                 st.markdown("<div class='detail-box'>", unsafe_allow_html=True)
                 st.markdown("**Log Call Outcome & Comment**")
+                form_key = f"{selected_caller}__{picked_uid}"
                 cur_outcome = str(rec_row.get("call_outcome") or "Pending")
                 out_idx = CALL_OUTCOMES.index(cur_outcome) if cur_outcome in CALL_OUTCOMES else 0
-                new_outcome = st.selectbox("Call Outcome", options=CALL_OUTCOMES, index=out_idx, key=f"outcome_{picked_uid}")
-                called_patient = st.checkbox("Called Patient", key=f"called_patient_{picked_uid}")
-                called_caregiver = st.checkbox("Called Caregiver", key=f"called_caregiver_{picked_uid}")
-                new_comment = st.text_area("Comment", value=str(rec_row.get("comment") or ""), height=110, placeholder="Enter call notes, callback time, reschedule details, etc.", key=f"comment_{picked_uid}")
-                next_dt_str = st.text_input("Next Call Date / Time", value=str(rec_row.get("next_call_date") or ""), placeholder="e.g. 2026-12-17 17:00", key=f"nextdt_{picked_uid}") if new_outcome == "Callback" else ""
-                if st.button("Save Call Entry", type="primary", key=f"save_entry_{picked_uid}"):
+                cur_called_to = str(rec_row.get("called_to") or "")
+                init_patient = cur_called_to in {"Patient", "Patient & Caregiver"}
+                init_caregiver = cur_called_to in {"Caregiver", "Patient & Caregiver"}
+
+                with st.form(key=f"call_log_form_{form_key}"):
+                    new_outcome = st.selectbox("Call Outcome", options=CALL_OUTCOMES, index=out_idx)
+                    called_patient = st.checkbox("Called Patient", value=init_patient)
+                    called_caregiver = st.checkbox("Called Caregiver", value=init_caregiver)
+                    new_comment = st.text_area(
+                        "Comment",
+                        value=str(rec_row.get("comment") or ""),
+                        height=110,
+                        placeholder="Enter call notes, callback time, reschedule details, etc.",
+                    )
+                    next_dt_str = st.text_input(
+                        "Next Call Date / Time",
+                        value=str(rec_row.get("next_call_date") or ""),
+                        placeholder="e.g. 2026-12-31 17:00",
+                    )
+                    submitted = st.form_submit_button("Save Call Entry", type="primary")
+
+                if submitted:
                     if new_outcome == "Pending":
                         st.error("Select a call outcome other than Pending.")
                     elif not new_comment.strip():
@@ -1528,8 +1583,12 @@ with tabs[2]:
                             reassigned_from=str(rec_row.get("reassigned_from") or ""),
                             call_outcome=new_outcome,
                             comment=new_comment.strip(),
-                            called_to="Patient & Caregiver" if called_patient and called_caregiver else ("Patient" if called_patient else "Caregiver"),
-                            next_call_date=next_dt_str.strip(),
+                            called_to=(
+                                "Patient & Caregiver"
+                                if called_patient and called_caregiver
+                                else ("Patient" if called_patient else "Caregiver")
+                            ),
+                            next_call_date=next_dt_str.strip() if new_outcome == "Callback" else "",
                             db_path=DB_PATH,
                         )
                         mark_pending_task_done(rec_row.to_dict())
