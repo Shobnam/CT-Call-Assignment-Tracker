@@ -92,7 +92,6 @@ AVAILABILITY_STATUSES: List[str] = [
 AI_SHEET_NAME = "Daily AI Calling List"
 IST = timezone(timedelta(hours=5, minutes=30))
 PENDING_KEY = "ct_pending_tasks_v2"
-COMPLETED_CONTEXT_KEY = "ct_completed_contexts_v1"
 DB_PATH = "call_tracker.db"
 
 
@@ -154,28 +153,28 @@ def init_db(db_path=None):
             cur.execute("SELECT 1 FROM public.ct_call_logs LIMIT 0")
 
 
-def save_context_call_log(row, assigned_caller, outcome, comment, called_to, next_call_date=""):
+def save_context_call_log(row, caller, outcome, comment, called_to, next_date=""):
     group = _task_group(row)
     if not group:
         return
-    context_id = _task_version(row)
-    if not context_id:
-        raise ValueError("Missing context ID/date; cannot save context-specific outcome")
-    raw_date = (row.get("requested_session_date_clean") if group == "Tickets"
-                else (row.get("ai_selected_slot_date") or row.get("ai_selected_date_display")))
+    version = _task_version(row)
+    if not version:
+        raise ValueError("Missing task context")
+    raw_date = (row.get("requested_session_date_clean") if group == "Tickets" else
+                (row.get("ai_selected_slot_date") or row.get("ai_selected_date_display")))
     context_date = _date_only(raw_date)
     with pg_connect() as conn:
         conn.execute("""INSERT INTO public.ct_call_context_logs
-            (patient_identifier, context_type, context_id, context_date, call_date,
-             assigned_caller, call_outcome, comment, called_to, next_call_date, updated_at)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,NOW())
-            ON CONFLICT (patient_identifier, context_type, context_id) DO UPDATE SET
-            context_date=EXCLUDED.context_date, call_date=EXCLUDED.call_date,
-            assigned_caller=EXCLUDED.assigned_caller, call_outcome=EXCLUDED.call_outcome,
-            comment=EXCLUDED.comment, called_to=EXCLUDED.called_to,
-            next_call_date=EXCLUDED.next_call_date, updated_at=NOW()""",
-            (norm_id(row.get("clean_identifier")), group, context_id, context_date,
-             today_ist(), assigned_caller, outcome, comment, called_to, next_call_date))
+          (patient_identifier,context_type,context_id,context_date,call_date,
+           assigned_caller,call_outcome,comment,called_to,next_call_date,updated_at)
+          VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,NOW())
+          ON CONFLICT (patient_identifier,context_type,context_id) DO UPDATE SET
+          context_date=EXCLUDED.context_date,call_date=EXCLUDED.call_date,
+          assigned_caller=EXCLUDED.assigned_caller,call_outcome=EXCLUDED.call_outcome,
+          comment=EXCLUDED.comment,called_to=EXCLUDED.called_to,
+          next_call_date=EXCLUDED.next_call_date,updated_at=NOW()""",
+          (norm_id(row.get("clean_identifier")),group,version,context_date,today_ist(),
+           caller,outcome,comment,called_to,next_date))
 
 
 def save_call_log(
@@ -320,18 +319,8 @@ def _json_row(row):
     return json.loads(json.dumps(clean, default=str, allow_nan=False))
 
 
-def _context_id(row):
-    key = _task_key(row)
-    return json.dumps([key, _task_version(row)], ensure_ascii=False) if key else ""
-
-
-def _completed_contexts():
-    return load_setting(COMPLETED_CONTEXT_KEY, {})
-
-
 def register_pending_upload(manual_df, tickets_df):
     tasks = load_setting(PENDING_KEY, {})
-    completed = _completed_contexts()
     frames = [manual_df]
     if tickets_df is not None and not tickets_df.empty:
         frames.append(tickets_df)
@@ -342,8 +331,7 @@ def register_pending_upload(manual_df, tickets_df):
                 continue
             version = _task_version(row)
             old = tasks.get(key)
-            same_context = bool(old and old.get("version") == version)
-            done = bool(completed.get(_context_id(row))) or (same_context and bool(old.get("done")))
+            done = bool(old.get("done")) if (old and old.get("version") == version) else False
             tasks[key] = {"version": version, "done": done, "row": _json_row(row)}
     save_setting(PENDING_KEY, tasks)
 
@@ -353,45 +341,34 @@ def mark_pending_task_done(row):
     if not key:
         return
     tasks = load_setting(PENDING_KEY, {})
-    version = _task_version(row)
-    completed = _completed_contexts()
-    completed[_context_id(row)] = True
-    save_setting(COMPLETED_CONTEXT_KEY, completed)
-    if key in tasks and tasks[key].get("version") == version:
+    if key in tasks:
         tasks[key]["done"] = True
         save_setting(PENDING_KEY, tasks)
 
 
 def merge_pending_tasks(manual_df, tickets_df):
     tasks = load_setting(PENDING_KEY, {})
-    completed = _completed_contexts()
     with pg_connect() as conn:
-        context_rows = conn.execute("""SELECT patient_identifier, context_type, context_id
+        done_rows = conn.execute("""SELECT patient_identifier, context_type, context_id
             FROM public.ct_call_context_logs WHERE call_outcome = ANY(%s)""", (list(DONE_OUTCOMES),)).fetchall()
-    done_contexts = {(norm_id(x["patient_identifier"]), x["context_type"], x["context_id"]) for x in context_rows}
-
-    def is_completed(row):
+    completed = {(norm_id(x["patient_identifier"]), x["context_type"], x["context_id"]) for x in done_rows}
+    def done(row):
         key = _task_key(row)
         if not key:
             return False
         version = _task_version(row)
-        registered = tasks.get(key, {})
-        return (bool(completed.get(_context_id(row)))
-                or (registered.get("version") == version and bool(registered.get("done")))
-                or (norm_id(row.get("clean_identifier")), _task_group(row), version) in done_contexts)
-
+        old = tasks.get(key, {})
+        return ((old.get("version") == version and bool(old.get("done"))) or
+                (norm_id(row.get("clean_identifier")), _task_group(row), version) in completed)
     frames = [manual_df]
     if tickets_df is not None and not tickets_df.empty:
         frames.append(tickets_df)
     combined = pd.concat(frames, ignore_index=True, sort=False)
-    # Filter BOTH current upload and carried-forward rows by exact context.
-    active = combined[~combined.apply(is_completed, axis=1)].copy()
-    current_keys = {_task_key(row) for row in active.to_dict("records") if _task_key(row)}
-    pending = [v["row"] for key, v in tasks.items()
-               if key not in current_keys and not v.get("done") and v.get("row")
-               and not is_completed(v["row"])]
-    if pending:
-        active = pd.concat([active, pd.DataFrame(pending)], ignore_index=True, sort=False)
+    active = combined[~combined.apply(done, axis=1)].copy()
+    current_keys = {_task_key(r) for r in active.to_dict("records") if _task_key(r)}
+    carry = [v["row"] for k, v in tasks.items() if k not in current_keys and v.get("row") and not done(v["row"])]
+    if carry:
+        active = pd.concat([active, pd.DataFrame(carry)], ignore_index=True, sort=False)
     return active.fillna("")
 
 
@@ -867,7 +844,9 @@ def get_reassignment_pool(df: pd.DataFrame, callers_df: pd.DataFrame) -> Tuple[p
     ]
     if not eligible_receivers:
         eligible_receivers = [str(r.caller) for r in callers_df.itertuples() if is_caller_active(str(r.availability))]
-    pool_mask = df["assigned_caller"].isin(inactive_or_half_leave) & (df["call_outcome"].fillna("Pending") == "Pending")
+    locks = load_setting("ct_stable_assignments_" + str(today_ist()), {})
+    already_moved = df["clean_identifier"].apply(lambda pid: bool(locks.get(norm_id(pid), {}).get("reassigned")) if isinstance(locks.get(norm_id(pid), {}), dict) else False)
+    pool_mask = df["assigned_caller"].isin(inactive_or_half_leave) & (df["call_outcome"].fillna("Pending") == "Pending") & ~already_moved
     pool_df = df[pool_mask].sort_values(["assigned_caller", "row_order"], kind="stable").copy()
     return pool_df, sorted(inactive_or_half_leave), eligible_receivers
 
@@ -1026,7 +1005,7 @@ def _merge_saved_logs(df: pd.DataFrame) -> pd.DataFrame:
     out = df.copy()
     outcomes, comments, called_to_values, next_dates, saved_callers, saved_reassigned = [], [], [], [], [], []
     for r in out.itertuples():
-        rec = logs.get(norm_id(r.clean_identifier))
+        rec = None if _task_key(r._asdict()) else logs.get(norm_id(r.clean_identifier))
         if rec:
             outcomes.append(rec.get("call_outcome") or "Pending")
             comments.append(rec.get("comment") or "")
@@ -1065,6 +1044,8 @@ def _run_assignment(force_fresh: bool = False) -> None:
     saved_reassignments = load_setting(reassignment_key, {}, DB_PATH)
     existing_map: dict[str, str] = {}
     locked_uids: set[str] = set()
+    assignment_key = "ct_stable_assignments_" + str(today_ist())
+    stable_assignments = load_setting(assignment_key, {})
 
     if not force_fresh:
         for r in merged.itertuples():
@@ -1096,6 +1077,15 @@ def _run_assignment(force_fresh: bool = False) -> None:
             st.session_state["tickets_loaded_df"] = tickets_base_df
 
     combined_input = _merge_saved_logs(merge_pending_tasks(merged, tickets_base_df))
+    # Lock existing caller for all contexts, even after refresh/re-upload.
+    for r in combined_input.itertuples():
+        pid = norm_id(r.clean_identifier)
+        saved = stable_assignments.get(pid, {})
+        caller = saved.get("caller", "") if isinstance(saved, dict) else str(saved)
+        if caller:
+            existing_map[r.row_uid] = caller
+            locked_uids.add(r.row_uid)
+
     assigned_df, unknown_lang_map = assign_calls_balanced(
         df=combined_input,
         callers_df=callers_df,
@@ -1105,6 +1095,15 @@ def _run_assignment(force_fresh: bool = False) -> None:
         locked_row_uids=locked_uids,
     )
 
+    for idx, r in assigned_df.iterrows():
+        pid = norm_id(r.get("clean_identifier"))
+        saved = stable_assignments.get(pid, {})
+        caller = saved.get("caller", "") if isinstance(saved, dict) else str(saved)
+        if caller:
+            assigned_df.at[idx, "assigned_caller"] = caller
+        elif pid:
+            stable_assignments[pid] = {"caller": str(r["assigned_caller"])}
+    save_setting(assignment_key, stable_assignments, DB_PATH)
     assigned_df["action_filter_group"] = assigned_df["clean_action"].fillna("UNSPECIFIED").astype(str).apply(
         lambda x: "MANUAL CALL" if x in {"KEEP", "MANUAL CALL"} else (
             "AI SELECTED - NOT IN PANEL" if x.startswith("AI SELECTED - NOT IN PANEL") else x
@@ -1136,6 +1135,11 @@ def _run_assignment(force_fresh: bool = False) -> None:
     assigned_df["assignment_status"] = assigned_df["reassigned_from"].fillna("").astype(str).apply(
         lambda x: "REASSIGNED" if x.strip() else "ORIGINAL"
     )
+    for idx, r in assigned_df.iterrows():
+        pid = norm_id(r.get("clean_identifier"))
+        if pid and str(r.get("assignment_basis", "")) == "Saved Half-Day Reassignment":
+            stable_assignments[pid] = {"caller": str(r["assigned_caller"]), "reassigned": True}
+    save_setting(assignment_key, stable_assignments, DB_PATH)
     st.session_state["assigned_df"] = assigned_df
     st.session_state["unknown_lang_map"] = unknown_lang_map
 
@@ -1681,6 +1685,9 @@ with tabs[2]:
                     elif not (called_patient or called_caregiver):
                         st.error("Select Called Patient or Called Caregiver (at least one).")
                     else:
+                        save_context_call_log(rec_row.to_dict(), str(rec_row["assigned_caller"]), new_outcome,
+                            new_comment.strip(), "Patient & Caregiver" if called_patient and called_caregiver else ("Patient" if called_patient else "Caregiver"),
+                            next_dt_str.strip() if new_outcome == "Callback" else "")
                         save_call_log(
                             row_uid=picked_uid,
                             identifier=str(rec_row["clean_identifier"]),
@@ -1744,6 +1751,12 @@ with tabs[3]:
                         if not has_log and str(r.reassigned_from or "").strip() and str(r.assignment_basis).startswith("Uniform Reassignment"):
                             saved_moves[str(r.row_uid)] = {"from": str(r.reassigned_from), "to": str(r.assigned_caller)}
                     save_setting("reassignments_" + str(today_ist()), saved_moves, DB_PATH)
+                    stable_key = "ct_stable_assignments_" + str(today_ist())
+                    locks = load_setting(stable_key, {})
+                    for moved in reassigned_df.itertuples():
+                        if str(moved.assignment_basis).startswith("Uniform Reassignment"):
+                            locks[norm_id(moved.clean_identifier)] = {"caller": str(moved.assigned_caller), "reassigned": True}
+                    save_setting(stable_key, locks, DB_PATH)
                     st.success(f"Uniformly reassigned **{moved_cnt}** pending rows across active callers!")
                     st.rerun()
             else:
@@ -1930,6 +1943,9 @@ with tabs[7]:
                     elif not (cp or cg):
                         st.error("Select Called Patient or Called Caregiver (at least one).")
                     else:
+                        save_context_call_log(row.to_dict(), str(row["assigned_caller"]), outcome,
+                            comment.strip(), "Patient & Caregiver" if cp and cg else ("Patient" if cp else "Caregiver"),
+                            next_date.strip() if outcome == "Callback" else "")
                         save_call_log(
                             row_uid=selected_uid,
                             identifier=str(row["clean_identifier"]),
