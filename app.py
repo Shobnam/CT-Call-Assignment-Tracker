@@ -154,6 +154,30 @@ def init_db(db_path=None):
             cur.execute("SELECT 1 FROM public.ct_call_logs LIMIT 0")
 
 
+def save_context_call_log(row, assigned_caller, outcome, comment, called_to, next_call_date=""):
+    group = _task_group(row)
+    if not group:
+        return
+    context_id = _task_version(row)
+    if not context_id:
+        raise ValueError("Missing context ID/date; cannot save context-specific outcome")
+    raw_date = (row.get("requested_session_date_clean") if group == "Tickets"
+                else (row.get("ai_selected_slot_date") or row.get("ai_selected_date_display")))
+    context_date = _date_only(raw_date)
+    with pg_connect() as conn:
+        conn.execute("""INSERT INTO public.ct_call_context_logs
+            (patient_identifier, context_type, context_id, context_date, call_date,
+             assigned_caller, call_outcome, comment, called_to, next_call_date, updated_at)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,NOW())
+            ON CONFLICT (patient_identifier, context_type, context_id) DO UPDATE SET
+            context_date=EXCLUDED.context_date, call_date=EXCLUDED.call_date,
+            assigned_caller=EXCLUDED.assigned_caller, call_outcome=EXCLUDED.call_outcome,
+            comment=EXCLUDED.comment, called_to=EXCLUDED.called_to,
+            next_call_date=EXCLUDED.next_call_date, updated_at=NOW()""",
+            (norm_id(row.get("clean_identifier")), group, context_id, context_date,
+             today_ist(), assigned_caller, outcome, comment, called_to, next_call_date))
+
+
 def save_call_log(
     row_uid,
     identifier,
@@ -341,41 +365,34 @@ def mark_pending_task_done(row):
 def merge_pending_tasks(manual_df, tickets_df):
     tasks = load_setting(PENDING_KEY, {})
     completed = _completed_contexts()
-    current = [manual_df]
+    with pg_connect() as conn:
+        context_rows = conn.execute("""SELECT patient_identifier, context_type, context_id
+            FROM public.ct_call_context_logs WHERE call_outcome = ANY(%s)""", (list(DONE_OUTCOMES),)).fetchall()
+    done_contexts = {(norm_id(x["patient_identifier"]), x["context_type"], x["context_id"]) for x in context_rows}
+
+    def is_completed(row):
+        key = _task_key(row)
+        if not key:
+            return False
+        version = _task_version(row)
+        registered = tasks.get(key, {})
+        return (bool(completed.get(_context_id(row)))
+                or (registered.get("version") == version and bool(registered.get("done")))
+                or (norm_id(row.get("clean_identifier")), _task_group(row), version) in done_contexts)
+
+    frames = [manual_df]
     if tickets_df is not None and not tickets_df.empty:
-        current.append(tickets_df)
-    combined = pd.concat(current, ignore_index=True, sort=False)
-    ordinary = combined[combined.apply(lambda r: not bool(_task_key(r)), axis=1)].copy()
-    pending = [v["row"] for v in tasks.values()
-               if not v.get("done") and v.get("row")
-               and not completed.get(_context_id(v["row"]))]
+        frames.append(tickets_df)
+    combined = pd.concat(frames, ignore_index=True, sort=False)
+    # Filter BOTH current upload and carried-forward rows by exact context.
+    active = combined[~combined.apply(is_completed, axis=1)].copy()
+    current_keys = {_task_key(row) for row in active.to_dict("records") if _task_key(row)}
+    pending = [v["row"] for key, v in tasks.items()
+               if key not in current_keys and not v.get("done") and v.get("row")
+               and not is_completed(v["row"])]
     if pending:
-        ordinary = pd.concat([ordinary, pd.DataFrame(pending)], ignore_index=True, sort=False)
-    return ordinary.fillna("")
-
-
-def reconcile_confirmed_legacy_context():
-    # One-time migration of the specifically confirmed historical case.
-    # Never infer other context completions from patient-only historical logs.
-    migration_key = "ct_legacy_p38055_20261230_reconciled"
-    if load_setting(migration_key, False):
-        return
-    tasks = load_setting(PENDING_KEY, {})
-    for key in ("AI Selected|P38055", "Tickets|P38055"):
-        if key != "AI Selected|P38055" or key not in tasks:
-            continue
-        task = tasks[key]
-        with pg_connect() as conn:
-            found = conn.execute(
-                """SELECT 1 FROM public.ct_call_logs
-                   WHERE patient_identifier=%s AND call_date=%s
-                   AND call_outcome=ANY(%s) AND NULLIF(TRIM(comment),'') IS NOT NULL
-                   LIMIT 1""",
-                ("P38055", datetime(2026, 12, 30).date(), list(DONE_OUTCOMES)),
-            ).fetchone()
-        if found:
-            mark_pending_task_done(task["row"])
-    save_setting(migration_key, True)
+        active = pd.concat([active, pd.DataFrame(pending)], ignore_index=True, sort=False)
+    return active.fillna("")
 
 
 def _date_only(value):
@@ -1078,7 +1095,6 @@ def _run_assignment(force_fresh: bool = False) -> None:
             tickets_base_df = prev_adf[prev_adf["source_tab"] == "Tickets"].copy()
             st.session_state["tickets_loaded_df"] = tickets_base_df
 
-    reconcile_confirmed_legacy_context()
     combined_input = _merge_saved_logs(merge_pending_tasks(merged, tickets_base_df))
     assigned_df, unknown_lang_map = assign_calls_balanced(
         df=combined_input,
