@@ -92,6 +92,7 @@ AVAILABILITY_STATUSES: List[str] = [
 AI_SHEET_NAME = "Daily AI Calling List"
 IST = timezone(timedelta(hours=5, minutes=30))
 PENDING_KEY = "ct_pending_tasks_v2"
+COMPLETED_CONTEXT_KEY = "ct_completed_contexts_v1"
 DB_PATH = "call_tracker.db"
 
 
@@ -295,8 +296,18 @@ def _json_row(row):
     return json.loads(json.dumps(clean, default=str, allow_nan=False))
 
 
+def _context_id(row):
+    key = _task_key(row)
+    return json.dumps([key, _task_version(row)], ensure_ascii=False) if key else ""
+
+
+def _completed_contexts():
+    return load_setting(COMPLETED_CONTEXT_KEY, {})
+
+
 def register_pending_upload(manual_df, tickets_df):
     tasks = load_setting(PENDING_KEY, {})
+    completed = _completed_contexts()
     frames = [manual_df]
     if tickets_df is not None and not tickets_df.empty:
         frames.append(tickets_df)
@@ -307,7 +318,8 @@ def register_pending_upload(manual_df, tickets_df):
                 continue
             version = _task_version(row)
             old = tasks.get(key)
-            done = bool(old.get("done")) if (old and old.get("version") == version) else False
+            same_context = bool(old and old.get("version") == version)
+            done = bool(completed.get(_context_id(row))) or (same_context and bool(old.get("done")))
             tasks[key] = {"version": version, "done": done, "row": _json_row(row)}
     save_setting(PENDING_KEY, tasks)
 
@@ -317,22 +329,53 @@ def mark_pending_task_done(row):
     if not key:
         return
     tasks = load_setting(PENDING_KEY, {})
-    if key in tasks:
+    version = _task_version(row)
+    completed = _completed_contexts()
+    completed[_context_id(row)] = True
+    save_setting(COMPLETED_CONTEXT_KEY, completed)
+    if key in tasks and tasks[key].get("version") == version:
         tasks[key]["done"] = True
         save_setting(PENDING_KEY, tasks)
 
 
 def merge_pending_tasks(manual_df, tickets_df):
     tasks = load_setting(PENDING_KEY, {})
+    completed = _completed_contexts()
     current = [manual_df]
     if tickets_df is not None and not tickets_df.empty:
         current.append(tickets_df)
     combined = pd.concat(current, ignore_index=True, sort=False)
     ordinary = combined[combined.apply(lambda r: not bool(_task_key(r)), axis=1)].copy()
-    pending = [v["row"] for v in tasks.values() if not v.get("done") and v.get("row")]
+    pending = [v["row"] for v in tasks.values()
+               if not v.get("done") and v.get("row")
+               and not completed.get(_context_id(v["row"]))]
     if pending:
         ordinary = pd.concat([ordinary, pd.DataFrame(pending)], ignore_index=True, sort=False)
     return ordinary.fillna("")
+
+
+def reconcile_confirmed_legacy_context():
+    # One-time migration of the specifically confirmed historical case.
+    # Never infer other context completions from patient-only historical logs.
+    migration_key = "ct_legacy_p38055_20261230_reconciled"
+    if load_setting(migration_key, False):
+        return
+    tasks = load_setting(PENDING_KEY, {})
+    for key in ("AI Selected|P38055", "Tickets|P38055"):
+        if key != "AI Selected|P38055" or key not in tasks:
+            continue
+        task = tasks[key]
+        with pg_connect() as conn:
+            found = conn.execute(
+                """SELECT 1 FROM public.ct_call_logs
+                   WHERE patient_identifier=%s AND call_date=%s
+                   AND call_outcome=ANY(%s) AND NULLIF(TRIM(comment),'') IS NOT NULL
+                   LIMIT 1""",
+                ("P38055", datetime(2026, 12, 30).date(), list(DONE_OUTCOMES)),
+            ).fetchone()
+        if found:
+            mark_pending_task_done(task["row"])
+    save_setting(migration_key, True)
 
 
 def _date_only(value):
@@ -1035,6 +1078,7 @@ def _run_assignment(force_fresh: bool = False) -> None:
             tickets_base_df = prev_adf[prev_adf["source_tab"] == "Tickets"].copy()
             st.session_state["tickets_loaded_df"] = tickets_base_df
 
+    reconcile_confirmed_legacy_context()
     combined_input = _merge_saved_logs(merge_pending_tasks(merged, tickets_base_df))
     assigned_df, unknown_lang_map = assign_calls_balanced(
         df=combined_input,
