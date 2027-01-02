@@ -245,6 +245,25 @@ def load_call_logs(db_path=None):
     }
 
 
+def load_today_logged_patient_callers():
+    """Read today's persisted completions, including tasks removed from active queues."""
+    with pg_connect() as conn:
+        rows = conn.execute("""
+            SELECT patient_identifier, assigned_caller
+            FROM public.ct_call_logs
+            WHERE call_date = %s AND call_outcome = ANY(%s)
+            UNION ALL
+            SELECT patient_identifier, assigned_caller
+            FROM public.ct_call_context_logs
+            WHERE call_date = %s AND call_outcome = ANY(%s)
+        """, (today_ist(), list(DONE_OUTCOMES), today_ist(), list(DONE_OUTCOMES))).fetchall()
+    by_patient = {}
+    for row in rows:
+        pid = norm_id(row["patient_identifier"])
+        if pid and pid not in by_patient:
+            by_patient[pid] = norm_text(row["assigned_caller"])
+    return by_patient
+
 def save_setting(key, payload, db_path=None):
     with pg_connect() as conn:
         conn.execute(
@@ -1537,9 +1556,20 @@ with tabs[2]:
             caller_tabs_list.append("Unassigned")
         selected_caller = st.radio("Select Caller Queue", options=caller_tabs_list, horizontal=True, key="caller_queue_selector")
         q_df = adf.copy() if selected_caller == "All" else adf[adf["assigned_caller"] == selected_caller].copy()
-        c_total = len(q_df)
-        c_done = int(q_df["call_outcome"].isin(DONE_OUTCOMES).sum())
-        c_pending = c_total - c_done
+        # Include today's saved completions even if a completed context task
+        # was removed from the active queue. Do not alter task/assignment state.
+        today_logged = load_today_logged_patient_callers()
+        active_done = q_df["call_outcome"].isin(DONE_OUTCOMES)
+        active_done_ids = set(q_df.loc[active_done, "clean_identifier"].map(norm_id))
+        all_active_done_ids = set(adf.loc[adf["call_outcome"].isin(DONE_OUTCOMES), "clean_identifier"].map(norm_id))
+        extra_done_ids = {
+            pid for pid, caller in today_logged.items()
+            if pid not in all_active_done_ids
+            and (selected_caller == "All" or caller == selected_caller)
+        }
+        c_done = int(active_done.sum()) + len(extra_done_ids)
+        c_pending = int((~active_done).sum())
+        c_total = c_done + c_pending
 
         m1, m2, m3 = st.columns(3)
         m1.metric("Total Assigned", c_total)
